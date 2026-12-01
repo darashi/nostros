@@ -1,11 +1,19 @@
-use alloc::{string::String, vec::Vec};
+use alloc::{borrow::Cow, string::String, vec::Vec};
 use core::{fmt::Write, str::FromStr};
 
 pub(crate) type Result<T> = core::result::Result<T, &'static str>;
 
+// The first byte needing JSON escaping is ASCII and starts a UTF-8 character.
+fn plain_end(text: &str) -> Option<usize> {
+    text.bytes()
+        .position(|b| b < 0x20 || matches!(b, b'"' | b'\\'))
+}
+
 pub(crate) fn quote(out: &mut String, text: &str) {
     out.push('"');
-    for c in text.chars() {
+    let (plain, rest) = text.split_at(plain_end(text).unwrap_or(text.len()));
+    out.push_str(plain);
+    for c in rest.chars() {
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
@@ -69,10 +77,14 @@ impl<'a> Parser<'a> {
     }
 
     fn escape(&mut self) -> Result<char> {
-        let c = self.rest.chars().next().ok_or("incomplete string escape")?;
-        self.rest = &self.rest[c.len_utf8()..];
-        Ok(match c {
-            '"' | '\\' | '/' => c,
+        let &byte = self
+            .rest
+            .as_bytes()
+            .first()
+            .ok_or("incomplete string escape")?;
+        self.rest = self.rest.get(1..).ok_or("invalid string escape")?;
+        Ok(match char::from(byte) {
+            c @ ('"' | '\\' | '/') => c,
             'b' => '\u{8}',
             'f' => '\u{c}',
             'n' => '\n',
@@ -96,42 +108,51 @@ impl<'a> Parser<'a> {
         })
     }
 
-    // A skipped string is validated without constructing its decoded representation.
-    fn scan_string(&mut self, mut out: Option<&mut String>) -> Result<()> {
-        self.expect("\"")?;
-        loop {
-            let offset = self
-                .rest
-                .bytes()
-                .position(|b| b < 0x20 || matches!(b, b'"' | b'\\'))
-                .ok_or("unterminated string")?;
-            if let Some(out) = &mut out {
-                out.push_str(&self.rest[..offset]);
-            }
-            self.rest = &self.rest[offset..];
-            if self.take("\"") {
-                return Ok(());
-            }
-            if !self.take("\\") {
-                return Err("unescaped control character");
-            }
-            if out.is_none() && self.take("u") {
-                // JSON syntax allows unpaired UTF-16 code units in escaped strings.
-                // Only a field decoded as Rust text needs a valid Unicode scalar.
-                self.hex4()?;
-            } else {
-                let c = self.escape()?;
-                if let Some(out) = &mut out {
-                    out.push(c);
-                }
-            }
-        }
+    fn plain(&mut self) -> Result<&'a str> {
+        let end = plain_end(self.rest).ok_or("unterminated string")?;
+        let (plain, rest) = self.rest.split_at(end);
+        self.rest = rest;
+        Ok(plain)
     }
 
-    pub(crate) fn string(&mut self) -> Result<String> {
-        let mut out = String::new();
-        self.scan_string(Some(&mut out))?;
-        Ok(out)
+    fn end_string(&mut self) -> Result<()> {
+        self.take("\"")
+            .then_some(())
+            .ok_or("unescaped control character")
+    }
+
+    fn skip_string(&mut self) -> Result<()> {
+        self.expect("\"")?;
+        self.plain()?;
+        while self.take("\\") {
+            if self.take("u") {
+                // JSON syntax allows unpaired UTF-16 code units in skipped strings.
+                self.hex4()?;
+            } else {
+                self.escape()?;
+            }
+            self.plain()?;
+        }
+        self.end_string()
+    }
+
+    pub(crate) fn string(&mut self) -> Result<Cow<'a, str>> {
+        self.expect("\"")?;
+        let plain = self.plain()?;
+        if self.take("\"") {
+            return Ok(Cow::Borrowed(plain));
+        }
+        let mut text = String::from(plain);
+        while self.take("\\") {
+            text.push(self.escape()?);
+            text.push_str(self.plain()?);
+        }
+        self.end_string()?;
+        Ok(Cow::Owned(text))
+    }
+
+    pub(crate) fn owned_string(&mut self) -> Result<String> {
+        self.string().map(Cow::into_owned)
     }
 
     fn digits(&mut self) -> Result<()> {
@@ -192,7 +213,7 @@ impl<'a> Parser<'a> {
 
     pub(crate) fn object(
         &mut self,
-        mut field: impl FnMut(String, &mut Self) -> Result<()>,
+        mut field: impl FnMut(Cow<'a, str>, &mut Self) -> Result<()>,
     ) -> Result<()> {
         self.expect("{")?;
         self.sequence("}", |p| {
@@ -221,13 +242,13 @@ impl<'a> Parser<'a> {
                     if !self.take(end) {
                         ends.push(end == "}");
                         if end == "}" {
-                            self.scan_string(None)?;
+                            self.skip_string()?;
                             self.expect(":")?;
                         }
                         continue;
                     }
                 }
-                Some(b'"') => self.scan_string(None)?,
+                Some(b'"') => self.skip_string()?,
                 Some(b'-' | b'0'..=b'9') => {
                     self.number()?;
                 }
@@ -245,7 +266,7 @@ impl<'a> Parser<'a> {
                 }
                 self.expect(",")?;
                 if object {
-                    self.scan_string(None)?;
+                    self.skip_string()?;
                     self.expect(":")?;
                 }
                 break;
@@ -260,12 +281,16 @@ mod tests {
 
     #[test]
     fn strings_roundtrip() {
-        let input = r#""\ud83d\ude80\/\b\f\n\r\t\u0001\\\"日本語""#;
+        assert!(matches!(
+            Parser::new(r#""日本語""#).string(),
+            Ok(Cow::Borrowed("日本語"))
+        ));
+        let input = r#""日本語\ud83d\ude80と\/\b\f\n\r\t\u0001\\\"終""#;
         let decoded = Parser::new(input).string().unwrap();
-        assert_eq!(decoded, "🚀/\u{8}\u{c}\n\r\t\x01\\\"日本語");
+        assert_eq!(decoded, "日本語🚀と/\u{8}\u{c}\n\r\t\x01\\\"終");
         let mut encoded = String::new();
         quote(&mut encoded, &decoded);
-        assert_eq!(encoded, r#""🚀/\b\f\n\r\t\u0001\\\"日本語""#);
+        assert_eq!(encoded, r#""日本語🚀と/\b\f\n\r\t\u0001\\\"終""#);
     }
 
     #[test]
@@ -281,6 +306,7 @@ mod tests {
             "1e+",
             "[1] true",
             "\"line\n\"",
+            r#""\雪""#,
             "\u{a0}null",
             "[ true false ]",
             "[{]",

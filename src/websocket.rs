@@ -226,6 +226,17 @@ fn fill(buffer: &mut Vec<u8>, size: usize, input: &mut &[u8]) -> bool {
     buffer.len() >= size
 }
 
+fn unmask(data: &mut [u8], mask: [u8; 4]) {
+    let (chunks, tail) = data.as_chunks_mut::<4>();
+    let word = u32::from_ne_bytes(mask);
+    for chunk in chunks {
+        *chunk = (u32::from_ne_bytes(*chunk) ^ word).to_ne_bytes();
+    }
+    for (byte, key) in tail.iter_mut().zip(mask) {
+        *byte ^= key;
+    }
+}
+
 #[derive(Default)]
 pub struct Frames {
     header: Vec<u8>,
@@ -304,9 +315,7 @@ impl Frames {
                 return Ok(None);
             }
             let mut data = core::mem::take(&mut self.payload);
-            for (i, byte) in data.iter_mut().enumerate() {
-                *byte ^= self.header[mask_start + i % 4];
-            }
+            unmask(&mut data, *self.header.last_chunk().unwrap());
             self.header.clear();
             match opcode {
                 8 => {
@@ -351,6 +360,26 @@ pub fn frame(opcode: u8, data: &[u8]) -> Vec<u8> {
     }
     frame.extend_from_slice(data);
     frame
+}
+
+#[cfg(test)]
+pub(crate) fn client_frame(first: u8, data: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![first];
+    match data.len() {
+        0..=125 => bytes.push(0x80 | data.len() as u8),
+        126..=65535 => {
+            bytes.push(0xfe);
+            bytes.extend((data.len() as u16).to_be_bytes());
+        }
+        _ => {
+            bytes.push(0xff);
+            bytes.extend((data.len() as u64).to_be_bytes());
+        }
+    }
+    let mask = [0x17, 0x63, 0xdb, 0x9a];
+    bytes.extend(mask);
+    bytes.extend(data.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+    bytes
 }
 
 #[cfg(test)]
@@ -399,25 +428,6 @@ mod tests {
         ] {
             assert_eq!(handshake(bad.as_bytes()), Err(HandshakeError::Version));
         }
-    }
-
-    fn client_frame(first: u8, data: &[u8]) -> Vec<u8> {
-        let mut bytes = vec![first];
-        match data.len() {
-            0..=125 => bytes.push(0x80 | data.len() as u8),
-            126..=65535 => {
-                bytes.push(0xfe);
-                bytes.extend((data.len() as u16).to_be_bytes());
-            }
-            _ => {
-                bytes.push(0xff);
-                bytes.extend((data.len() as u64).to_be_bytes());
-            }
-        }
-        let mask = [1, 2, 3, 4];
-        bytes.extend(mask);
-        bytes.extend(data.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
-        bytes
     }
 
     #[test]

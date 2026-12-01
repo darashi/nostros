@@ -59,3 +59,9 @@ One lwIP listener serves port 80. Its accept callback hands each new connection 
 The kernel uses Rust's `core` and `alloc` and links lwIP's C implementation. The guest test client runs on the host and uses `std`. Both Cargo packages build without external crates. The flake supplies the Rust toolchain, Unikraft, lwIP and QEMU.
 
 Run `nix flake check` for the full suite, or `nix develop -c cargo test --frozen --release --lib` for the unit tests alone. The Rust unit tests cover the BIP-340 verification vectors, protocol handling and connection state transitions. The integration tests in `tests/guest` boot a fresh kernel per test and connect over TCP. They replay events signed with rust-nostr, sign larger events with a fixed test key, and check publishing, history queries including concurrent ones, live delivery, connection limits, back-to-back HTTP requests, slow readers, closing a subscriber whose outgoing queue overflows and loss of history after a restart.
+
+To measure event verification, JSON parsing and encoding, and WebSocket decoding on the host, run the release benchmark. It reports the median of five timed batches in nanoseconds per operation.
+
+```sh
+nix develop -c cargo test --frozen --release --lib relay_paths_benchmark -- --ignored --nocapture
+```

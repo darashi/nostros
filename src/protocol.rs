@@ -1,4 +1,4 @@
-use alloc::{format, string::String, vec::Vec};
+use alloc::{borrow::Cow, format, string::String, vec::Vec};
 use core::{fmt::Write, mem::size_of};
 
 use crate::crypto::{sha256, unhex, verify};
@@ -43,14 +43,14 @@ impl Event {
         let mut tags = None;
         let mut content = None;
         let mut sig = None;
-        Parser::new(raw).object(|key, p| match key.as_str() {
-            "id" => set_once(&mut id, p.string()?),
-            "pubkey" => set_once(&mut pubkey, p.string()?),
+        Parser::new(raw).object(|key, p| match key.as_ref() {
+            "id" => set_once(&mut id, p.owned_string()?),
+            "pubkey" => set_once(&mut pubkey, p.owned_string()?),
             "created_at" => set_once(&mut created_at, p.integer()?),
             "kind" => set_once(&mut kind, p.integer()?),
             "tags" => set_once(&mut tags, read_tags(p)?),
-            "content" => set_once(&mut content, p.string()?),
-            "sig" => set_once(&mut sig, p.string()?),
+            "content" => set_once(&mut content, p.owned_string()?),
+            "sig" => set_once(&mut sig, p.owned_string()?),
             _ => p.raw().map(|_| ()),
         })?;
         Ok(Self {
@@ -159,7 +159,7 @@ fn read_tags(p: &mut Parser<'_>) -> json::Result<Vec<Vec<String>>> {
                 return Err("too many tag elements");
             }
             remaining -= 1;
-            tag.push(p.string()?);
+            tag.push(p.owned_string()?);
             Ok(())
         })?;
         if tag.is_empty() {
@@ -250,7 +250,7 @@ impl Filter {
     fn read(raw: &str) -> json::Result<Self> {
         let mut filter = Self::default();
         let mut remaining = MAX_FILTER_VALUES;
-        Parser::new(raw).object(|key, p| match key.as_str() {
+        Parser::new(raw).object(|key, p| match key.as_ref() {
             "since" => set_once(&mut filter.since, p.integer()?),
             "until" => set_once(&mut filter.until, p.integer()?),
             "limit" => set_once(&mut filter.limit, p.integer()?),
@@ -276,7 +276,7 @@ impl Filter {
                 let values = if matches!(letter, b'e' | b'p') {
                     read_values(p, &mut remaining, read_filter_hex)?
                 } else {
-                    read_values(p, &mut remaining, Parser::string)?
+                    read_values(p, &mut remaining, Parser::owned_string)?
                 };
                 filter.tags.push((letter, values));
                 Ok(())
@@ -292,13 +292,13 @@ fn read_filter_hex(p: &mut Parser<'_>) -> json::Result<String> {
     if unhex::<32>(&text).is_none() {
         return Err("expected complete lowercase hex");
     }
-    Ok(text)
+    Ok(text.into_owned())
 }
 
 // Borrow arguments so malformed and throttled requests can still be correlated.
 // One extra filter distinguishes an oversized request without storing its tail.
 struct Envelope<'a> {
-    command: String,
+    command: Cow<'a, str>,
     argument: Option<&'a str>,
     rest: Vec<&'a str>,
 }
@@ -345,7 +345,9 @@ fn rejected_event(raw: Option<&str>, reason: &'static str) -> Rejection {
             .is_ok()
     });
     Rejection::Event(
-        id.filter(|s| valid && s.len() <= 64).unwrap_or_default(),
+        id.filter(|s| valid && s.len() <= 64)
+            .unwrap_or_default()
+            .into_owned(),
         reason,
     )
 }
@@ -357,7 +359,7 @@ pub fn parse(input: &str, rate_limited: bool) -> Result<Command, Rejection> {
         rest,
     } = Envelope::read(input)
         .map_err(|_| Rejection::Notice("invalid: expected a JSON command array"))?;
-    match command.as_str() {
+    match command.as_ref() {
         "EVENT" => {
             let invalid = "invalid: expected a NIP-01 event object";
             if rate_limited {
@@ -380,7 +382,8 @@ pub fn parse(input: &str, rate_limited: bool) -> Result<Command, Rejection> {
         "REQ" | "CLOSE" => {
             let id = argument
                 .and_then(|r| Parser::new(r).string().ok())
-                .filter(|s| !s.is_empty() && s.chars().count() <= 64);
+                .filter(|s| !s.is_empty() && s.chars().count() <= 64)
+                .map(Cow::into_owned);
             let Some(id) = id else {
                 let reason = "invalid: subscription id must contain 1 to 64 characters";
                 return Err(if command == "REQ" {
@@ -460,6 +463,7 @@ mod tests {
     fn filters_reject_duplicate_unknown_and_oversized_conditions() {
         for filter in [
             r#"{"since":1,"since":2}"#,
+            r#"{"since":1,"s\u0069nce":2}"#,
             r##"{"#t":[],"#t":[]}"##,
             r#"{"kinds":null}"#,
             r#"{"since":-0}"#,
@@ -507,5 +511,78 @@ mod tests {
         assert!(matches!(parse(&close, true), Ok(Command::Close(actual)) if actual == id));
         let long = format!(r#"["REQ","{id}雪",{{}}]"#);
         assert!(matches!(parse(&long, false), Err(Rejection::Req(_, _))));
+    }
+
+    #[test]
+    #[ignore = "host performance benchmark"]
+    fn relay_paths_benchmark() {
+        use crate::websocket::{Frames, client_frame};
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+
+        fn measure<T>(name: &str, mut operation: impl FnMut() -> T) {
+            let mut sample = |iterations| {
+                let start = Instant::now();
+                for _ in 0..iterations {
+                    black_box(operation());
+                }
+                start.elapsed()
+            };
+            let mut iterations = 1;
+            while sample(iterations) < Duration::from_millis(25) {
+                iterations *= 2;
+            }
+            let mut samples = [Duration::ZERO; 5];
+            for elapsed in &mut samples {
+                *elapsed = sample(iterations);
+            }
+            samples.sort_unstable();
+            let ns = samples[2].as_secs_f64() * 1e9 / f64::from(iterations);
+            println!("{name:32} {ns:>10.1} ns/op");
+        }
+
+        let signed = include_str!("../tests/guest/data/rust-nostr.jsonl")
+            .lines()
+            .next()
+            .unwrap();
+        let Ok(Command::Event(mut event)) = parse(signed, false) else {
+            panic!("expected a signed event");
+        };
+        measure("event/verify", || black_box(&event).verify().unwrap());
+        for (name, content) in [
+            ("plain", "Long multilingual note. 日本語 🚀 ".repeat(200)),
+            ("escaped", "{\"x\":\"a\\b\"}\n".repeat(200)),
+        ] {
+            event.content = content;
+            let encode = || {
+                let mut json = String::new();
+                black_box(&event).write_json(&mut json);
+                json
+            };
+            let json = encode();
+            measure(&format!("event/encode/{name}"), encode);
+            measure(&format!("event/parse/{name}"), || {
+                Event::read(black_box(&json)).unwrap()
+            });
+        }
+        measure("req/parse", || {
+            parse(
+                black_box(r#"["REQ","notes",{"kinds":[1,7],"limit":25}]"#),
+                false,
+            )
+            .ok()
+            .unwrap()
+        });
+        for (size, chunk_size) in [(31, 64), (65_535, 65_550), (65_535, 1024)] {
+            let wire = client_frame(0x81, &vec![b'x'; size]);
+            let mut frames = Frames::default();
+            measure(&format!("ws/{size}/chunk-{chunk_size}"), || {
+                let mut message = None;
+                for mut chunk in black_box(&wire).chunks(chunk_size) {
+                    message = frames.receive(&mut chunk).unwrap();
+                }
+                message.unwrap()
+            });
+        }
     }
 }

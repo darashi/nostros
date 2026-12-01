@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 
 use crate::crypto::{sha256, unhex, verify};
 use crate::json::{Parser, quote};
@@ -11,7 +12,7 @@ pub fn quoted(text: &str) -> String {
 
 pub fn string(raw: &str) -> String {
     let mut p = Parser::new(raw);
-    let text = p.string().unwrap();
+    let text = p.owned_string().unwrap();
     p.end().unwrap();
     text
 }
@@ -45,7 +46,7 @@ impl Event {
         let mut p = Parser::new(raw);
         let mut fields = Vec::new();
         p.object(|key, p| {
-            fields.push((key, p.raw()?.to_owned()));
+            fields.push((key.into_owned(), p.raw()?.to_owned()));
             Ok(())
         })
         .unwrap();
@@ -134,12 +135,20 @@ pub fn signed(kind: u16, created_at: i64, content: &str) -> Event {
     verify(&x, &id, &sig).unwrap();
     let raw = format!(
         r#"{{"id":"{}","pubkey":"{GENERATOR_X}","created_at":{created_at},"kind":{kind},"tags":[],"content":{content},"sig":"{}"}}"#,
-        hex(&id),
-        hex(&sig)
+        Hex(&id),
+        Hex(&sig)
     );
     Event::parse(&raw)
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+struct Hex<'a, const N: usize>(&'a [u8; N]);
+
+impl<const N: usize> fmt::Display for Hex<'_, N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let pairs = self
+            .0
+            .map(|b| [DIGITS[usize::from(b >> 4)], DIGITS[usize::from(b & 15)]]);
+        f.write_str(str::from_utf8(pairs.as_flattened()).expect("hex digits are ASCII"))
+    }
 }

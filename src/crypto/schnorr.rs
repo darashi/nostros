@@ -63,6 +63,14 @@ impl Field {
     fn square(self) -> Self {
         self * self
     }
+
+    fn squares(mut self, count: usize) -> Self {
+        for _ in 0..count {
+            self = self.square();
+        }
+        self
+    }
+
     fn twice(self) -> Self {
         self + self
     }
@@ -146,17 +154,21 @@ impl Affine {
         }
         let x = Field(x);
         let c = x.square() * x + Field([7, 0, 0, 0]);
-        // Since p == 3 mod 4, c^((p+1)/4) is a square root if one exists.
-        const EXP: Words = [0xffffffffbfffff0c, u64::MAX, u64::MAX, 0x3fffffffffffffff];
-        let mut y = Field::ONE;
-        for limb in EXP.into_iter().rev() {
-            for bit in (0..64).rev() {
-                y = y.square();
-                if limb >> bit & 1 != 0 {
-                    y = y * c;
-                }
-            }
-        }
+        // c^((p+1)/4) is a square root if one exists. Build the runs of
+        // ones in that exponent using x_k = c^(2^k - 1).
+        let x2 = c.square() * c;
+        let x3 = x2.square() * c;
+        let x6 = x3.squares(3) * x3;
+        let x9 = x6.squares(3) * x3;
+        let x11 = x9.squares(2) * x2;
+        let x22 = x11.squares(11) * x11;
+        let x44 = x22.squares(22) * x22;
+        let x88 = x44.squares(44) * x44;
+        let x176 = x88.squares(88) * x88;
+        let x220 = x176.squares(44) * x44;
+        let x223 = x220.squares(3) * x3;
+        // Binary exponent: 223 ones, 0, 22 ones, 0000, 11, 00.
+        let mut y = ((x223.squares(23) * x22).squares(6) * x2).squares(2);
         if y.square() != c {
             return None;
         }
@@ -164,6 +176,13 @@ impl Affine {
             y = Field::ZERO - y;
         }
         Some(Self { x, y })
+    }
+
+    fn negate(self) -> Self {
+        Self {
+            x: self.x,
+            y: Field::ZERO - self.y,
+        }
     }
 }
 
@@ -230,6 +249,32 @@ impl Point {
         let zz = self.z.square();
         self.z != Field::ZERO && self.x == other.x * zz && self.y == other.y * (zz * self.z)
     }
+
+    fn add_digit(self, digit: i8, point: Affine, negative: Affine) -> Self {
+        match digit {
+            1 => self.add_affine(point),
+            -1 => self.add_affine(negative),
+            _ => self,
+        }
+    }
+}
+
+// Replace runs of ones by signed digits so adjacent nonzero digits are avoided.
+// The carry out of a run can extend a 256-bit scalar by one digit.
+fn signed_digits(scalar: Words) -> [i8; 257] {
+    let mut digits = [0; 257];
+    for (limb, chunk) in scalar.into_iter().zip(digits.as_chunks_mut::<64>().0) {
+        for (bit, digit) in chunk.iter_mut().enumerate() {
+            *digit = ((limb >> bit) & 1) as i8;
+        }
+    }
+    for i in 0..256 {
+        if digits[i] == 2 || (digits[i] == 1 && digits[i + 1] == 1) {
+            digits[i] -= 2;
+            digits[i + 1] += 1;
+        }
+    }
+    digits
 }
 
 pub(crate) fn verify(key: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> Result<(), &'static str> {
@@ -240,25 +285,22 @@ pub(crate) fn verify(key: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> Result<(), &
     let Some(r) = Affine::lift_x(words(&sig[..32])) else {
         return Err("invalid: invalid signature");
     };
-    let Some(mut minus_key) = Affine::lift_x(words(key)) else {
+    let Some(public_key) = Affine::lift_x(words(key)) else {
         return Err("invalid: invalid public key");
     };
-    minus_key.y = Field::ZERO - minus_key.y;
 
     let tag = sha256(b"BIP0340/challenge");
     let challenge = [tag.as_slice(), &tag, &sig[..32], key, msg].concat();
     let e = words(&sha256(&challenge));
 
     // Calculate sG - eP. Multiplication in the order-n group reduces e implicitly.
+    let minus_key = public_key.negate();
+    let minus_generator = GENERATOR.negate();
     let mut sum = Point::INFINITY;
-    for i in (0..256).rev() {
+    for (s_digit, e_digit) in signed_digits(s).into_iter().zip(signed_digits(e)).rev() {
         sum = sum.double();
-        if s[i / 64] >> (i % 64) & 1 != 0 {
-            sum = sum.add_affine(GENERATOR);
-        }
-        if e[i / 64] >> (i % 64) & 1 != 0 {
-            sum = sum.add_affine(minus_key);
-        }
+        sum = sum.add_digit(s_digit, GENERATOR, minus_generator);
+        sum = sum.add_digit(e_digit, minus_key, public_key);
     }
     if sum.equals_affine(r) {
         Ok(())
@@ -271,6 +313,19 @@ pub(crate) fn verify(key: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> Result<(), &
 mod tests {
     use super::*;
     use crate::crypto::unhex;
+
+    #[test]
+    fn signed_digits_carry_across_limbs_and_past_the_top_bit() {
+        let mut expected = [0; 257];
+        expected[63] = -1;
+        expected[66] = 1;
+        assert_eq!(signed_digits([1 << 63, 3, 0, 0]), expected);
+
+        let mut expected = [0; 257];
+        expected[0] = -1;
+        expected[256] = 1;
+        assert_eq!(signed_digits([u64::MAX; 4]), expected);
+    }
 
     #[test]
     fn bip340_verification_vectors() {

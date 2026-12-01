@@ -53,6 +53,7 @@ impl<T: Transport> Client<T> {
             match self.peer.input() {
                 Input::Reset => return None,
                 Input::Eof => {
+                    self.connection.receive_eof();
                     eof = true;
                     break;
                 }
@@ -159,19 +160,8 @@ mod tests {
         relay.disconnect(id);
     }
 
-    /// A masked client frame with an all-zero mask.
-    fn client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
-        let mut bytes = alloc::vec![0x80 | opcode];
-        match payload.len() {
-            n @ 0..=125 => bytes.push(0x80 | n as u8),
-            n => {
-                bytes.push(0x80 | 126);
-                bytes.extend((n as u16).to_be_bytes());
-            }
-        }
-        bytes.extend([0; 4]);
-        bytes.extend(payload);
-        bytes
+    fn client_frame(opcode: u8, data: &[u8]) -> Vec<u8> {
+        crate::websocket::client_frame(0x80 | opcode, data)
     }
 
     fn text(command: &str) -> Vec<u8> {
@@ -362,5 +352,26 @@ mod tests {
             2 * MESSAGES_PER_PASS * pong.len()
         );
         assert!(net.clients[1].peer.output.ends_with(b"Hello, world!\n"));
+    }
+
+    #[test]
+    fn half_close_retries_and_reset_releases_an_open_session() {
+        let mut net = Net::new();
+        let mut half_closed = Buffer::new(b"GET / HTTP/1.1\r\n");
+        half_closed.eof = true;
+        half_closed.allow_close = false;
+        net.accept(half_closed, 0);
+        net.service(0, NOW);
+        assert!(net.clients[0].peer.output.starts_with(b"HTTP/1.1 400 "));
+        assert_eq!(net.service(1, NOW), Some(DRAIN_MS));
+        net.clients[0].peer.allow_close = true;
+        net.service(2, NOW);
+        assert!(net.clients.is_empty());
+        net.accept(Buffer::new(UPGRADE), 5);
+        net.service(5, NOW);
+        net.clients[0].peer.reset = true;
+        net.service(6, NOW);
+        assert!(net.clients.is_empty());
+        assert!((0..MAX_SESSIONS).all(|_| net.relay.connect().is_some()));
     }
 }

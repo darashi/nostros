@@ -156,6 +156,16 @@ impl Connection {
         }
     }
 
+    /// A peer that half-closes after a partial HTTP request can still read the error response.
+    pub fn receive_eof(&mut self) {
+        if !self.closed
+            && let State::Request { head, .. } = &self.state
+            && !head.is_empty()
+        {
+            self.close(BAD_REQUEST);
+        }
+    }
+
     fn route(&mut self, relay: &mut Relay, head: &[u8], now_ms: u64) {
         let line = head.split(|&b| b == b'\r').next().unwrap_or_default();
         let mut parts = line.split(|&b| b == b' ');
@@ -333,18 +343,7 @@ mod tests {
     }
 
     fn client_frame(opcode: u8, data: &[u8]) -> Vec<u8> {
-        let mut bytes = vec![0x80 | opcode];
-        match data.len() {
-            n @ 0..=125 => bytes.push(0x80 | n as u8),
-            n => {
-                bytes.push(0xfe);
-                bytes.extend((n as u16).to_be_bytes());
-            }
-        }
-        let mask = [7, 1, 2, 3];
-        bytes.extend(mask);
-        bytes.extend(data.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
-        bytes
+        crate::websocket::client_frame(0x80 | opcode, data)
     }
 
     fn server_frames(mut bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
