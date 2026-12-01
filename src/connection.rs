@@ -5,6 +5,7 @@
 //! holds and the output is drained.
 
 use alloc::vec::Vec;
+use core::mem;
 
 use crate::{
     protocol::{self, Command, Rejection},
@@ -68,6 +69,11 @@ struct Session {
     next_ping: u64,
     ping_number: u32,
     awaiting_pong: bool,
+    // Control frames wait here until the output drains, so a peer that pings without reading
+    // holds one pong rather than one per ping (RFC 6455 5.5.3 allows answering only the most
+    // recent ping), and a peer that answers pings blindly holds one ping.
+    ping_unsent: bool,
+    pong: Option<Vec<u8>>,
 }
 
 enum State {
@@ -94,7 +100,9 @@ impl Connection {
     }
 
     /// Consumes input up to the end of the request head or of one WebSocket message and returns
-    /// the number of bytes used. Pass the rest on the next call, after draining output.
+    /// the number of bytes used. Pass the rest on the next call. Input is taken whether or not
+    /// output is pending: replies wait in the relay's bounded queue and a pong replaces any
+    /// pong not yet sent, so the output does not grow with the input.
     pub fn receive(&mut self, relay: &mut Relay, input: &[u8], now_ms: u64, unix_s: i64) -> usize {
         if self.closed {
             return input.len();
@@ -113,7 +121,7 @@ impl Connection {
                 let head_len = start + end + 4;
                 let used = taken - (head.len() - head_len);
                 head.truncate(head_len);
-                let head = core::mem::take(head);
+                let head = mem::take(head);
                 self.route(relay, &head, now_ms);
                 used
             }
@@ -133,9 +141,7 @@ impl Connection {
                             Err(error) => relay.reject(session.id, error),
                         }
                     }
-                    Ok(Some(Message::Ping(payload))) => {
-                        self.output.extend_from_slice(&frame(10, &payload));
-                    }
+                    Ok(Some(Message::Ping(payload))) => session.pong = Some(payload),
                     Ok(Some(Message::Pong(payload))) => {
                         if payload == session.ping_number.to_be_bytes() {
                             session.awaiting_pong = false;
@@ -189,15 +195,24 @@ impl Connection {
             next_ping: now_ms + PING_INTERVAL_MS,
             ping_number: 0,
             awaiting_pong: false,
+            ping_unsent: false,
+            pong: None,
         });
     }
 
-    /// Bytes ready to send. Once those are drained, the next call pulls a bounded batch of
-    /// replies from the relay.
+    /// Bytes ready to send. Once those are drained, the next call adds any pending ping and pong
+    /// and pulls a bounded batch of replies from the relay.
     pub fn output(&mut self, relay: &mut Relay) -> &[u8] {
         if let (false, true, State::Open(session)) =
-            (self.closed, self.output.is_empty(), &self.state)
+            (self.closed, self.output.is_empty(), &mut self.state)
         {
+            if let Some(payload) = session.pong.take() {
+                self.output.extend_from_slice(&frame(10, &payload));
+            }
+            if mem::take(&mut session.ping_unsent) {
+                self.output
+                    .extend_from_slice(&frame(9, &session.ping_number.to_be_bytes()));
+            }
             let id = session.id;
             for _ in 0..DELIVERY_BATCH {
                 match relay.next(id) {
@@ -246,8 +261,7 @@ impl Connection {
                 session.ping_number = session.ping_number.wrapping_add(1);
                 session.awaiting_pong = true;
                 session.next_ping = now_ms + PING_INTERVAL_MS;
-                self.output
-                    .extend_from_slice(&frame(9, &session.ping_number.to_be_bytes()));
+                session.ping_unsent = true;
             }
         }
     }
@@ -570,5 +584,61 @@ mod tests {
         assert_eq!(close_code(&sent), 1001);
         assert!(connection.is_closed());
         connection.release(&mut relay);
+    }
+
+    // Opens a session whose output holds one EOSE that the transport has not sent.
+    fn open_with_pending_output(relay: &mut Relay) -> (Connection, Vec<u8>) {
+        let mut connection = open(relay, 0);
+        let req = client_frame(1, br#"["REQ","s",{"ids":[]}]"#);
+        assert_eq!(connection.receive(relay, &req, 0, NOW), req.len());
+        let pending = connection.output(relay).to_vec();
+        assert_eq!(texts(&pending), [r#"["EOSE","s"]"#]);
+        (connection, pending)
+    }
+
+    #[test]
+    fn pings_while_output_waits_leave_one_pong() {
+        let mut relay = Relay::new();
+        let (mut connection, pending) = open_with_pending_output(&mut relay);
+        for n in 0..1000u32 {
+            let ping = client_frame(9, &n.to_be_bytes());
+            assert_eq!(connection.receive(&mut relay, &ping, 0, NOW), ping.len());
+            assert_eq!(connection.output(&mut relay), pending);
+        }
+        // Half a frame has gone out when the next ping arrives; the pong follows that frame.
+        connection.consume(3);
+        let ping = client_frame(9, b"last");
+        connection.receive(&mut relay, &ping, 0, NOW);
+        let mut sent = pending[..3].to_vec();
+        sent.extend(drain(&mut connection, &mut relay));
+        assert_eq!(
+            server_frames(&sent),
+            [(1, br#"["EOSE","s"]"#.to_vec()), (10, b"last".to_vec())]
+        );
+
+        // Pings read before any output is taken also get one pong, for the latest of them.
+        let mut connection = open(&mut relay, 0);
+        for payload in [b"a", b"b", b"c"] {
+            connection.receive(&mut relay, &client_frame(9, payload), 0, NOW);
+        }
+        let sent = drain(&mut connection, &mut relay);
+        assert_eq!(server_frames(&sent), [(10, b"c".to_vec())]);
+    }
+
+    #[test]
+    fn blind_pongs_while_output_waits_leave_one_ping() {
+        let mut relay = Relay::new();
+        let (mut connection, pending) = open_with_pending_output(&mut relay);
+        // The peer guesses each ping's payload and answers it without reading.
+        for n in 1..=10u32 {
+            connection.handle_timeout(n as u64 * 60_000);
+            let pong = client_frame(10, &n.to_be_bytes());
+            connection.receive(&mut relay, &pong, n as u64 * 60_000 + 1, NOW);
+            assert_eq!(connection.output(&mut relay), pending);
+        }
+        assert!(!connection.is_closed());
+        connection.consume(pending.len());
+        let sent = drain(&mut connection, &mut relay);
+        assert_eq!(server_frames(&sent), [(9, 10u32.to_be_bytes().to_vec())]);
     }
 }

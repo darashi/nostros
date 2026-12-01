@@ -1,9 +1,10 @@
-//! Serves the HTTP and WebSocket connections accepted by lwIP.
+//! Fair scheduling of the HTTP and WebSocket connections accepted by lwIP.
 
 use alloc::vec::Vec;
 
 use crate::{connection::Connection, relay::Relay};
 
+const MESSAGES_PER_PASS: usize = 16;
 const DRAIN_MS: u64 = 10_000;
 
 pub enum Input<'a> {
@@ -48,13 +49,9 @@ impl<T: Transport> Client<T> {
         self.connection.handle_timeout(now_ms);
         let mut received = false;
         let mut eof = false;
-        loop {
-            self.flush(relay);
-            let waiting = !self.connection.output(relay).is_empty();
+        for _ in 0..MESSAGES_PER_PASS {
             match self.peer.input() {
                 Input::Reset => return None,
-                // The connection takes more input only after its output drains.
-                _ if waiting => break,
                 Input::Eof => {
                     eof = true;
                     break;
@@ -66,10 +63,12 @@ impl<T: Transport> Client<T> {
                     }
                     self.peer.consume(used);
                     received = true;
+                    self.flush(relay);
                 }
                 _ => break,
             }
         }
+        self.flush(relay);
         if self.connection.is_closed() || eof {
             if self.connection.output(relay).is_empty() && self.peer.close() {
                 return None;
@@ -136,7 +135,7 @@ mod tests {
     use super::*;
     use crate::protocol::{Command, Event};
     use crate::relay::MAX_SESSIONS;
-    use alloc::format;
+    use alloc::{format, string::String};
     const UPGRADE: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
 
     /// Stores `count` unsigned events of `size` content bytes. The relay trusts its caller, so
@@ -179,6 +178,42 @@ mod tests {
         client_frame(1, command.as_bytes())
     }
 
+    /// Splits what a client reads into the response head and the server's frames.
+    #[derive(Default)]
+    struct Stream {
+        bytes: Vec<u8>,
+        head_read: bool,
+    }
+
+    impl Stream {
+        fn frames(&mut self, data: &[u8]) -> Vec<(u8, Vec<u8>)> {
+            self.bytes.extend_from_slice(data);
+            if !self.head_read {
+                let Some(end) = self.bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    return Vec::new();
+                };
+                assert!(self.bytes.starts_with(b"HTTP/1.1 101 "));
+                self.bytes.drain(..end + 4);
+                self.head_read = true;
+            }
+            let mut frames = Vec::new();
+            loop {
+                let (len, start) = match self.bytes[..] {
+                    [_, 126, a, b, ..] => (u16::from_be_bytes([a, b]) as usize, 4),
+                    [_, 127, ..] => panic!("unexpected 64-bit length"),
+                    [_, n, ..] if n < 126 => (n as usize, 2),
+                    _ => return frames,
+                };
+                if self.bytes.len() < start + len {
+                    return frames;
+                }
+                let opcode = self.bytes[0] & 15;
+                frames.push((opcode, self.bytes[start..start + len].to_vec()));
+                self.bytes.drain(..start + len);
+            }
+        }
+    }
+
     // Model lwIP's accepted input and bounded send queue, stepping virtual time independently.
     struct Buffer {
         input: Vec<u8>,
@@ -199,6 +234,10 @@ mod tests {
                 reset: false,
                 allow_close: true,
             }
+        }
+
+        fn read(&mut self, n: usize) -> Vec<u8> {
+            self.output.drain(..n.min(self.output.len())).collect()
         }
     }
 
@@ -251,5 +290,77 @@ mod tests {
         net.service(130_000, NOW);
         assert!(net.clients.is_empty());
         assert!((0..MAX_SESSIONS).all(|_| net.relay.connect().is_some()));
+    }
+
+    #[test]
+    fn slow_reader_that_answers_pings_stays_connected() {
+        let mut net = replay();
+        let mut stream = Stream::default();
+        let (mut events, mut pings) = (0, 0);
+        for now_ms in (0..250_000).step_by(100) {
+            net.service(now_ms, NOW);
+            let peer = &mut net.clients[0].peer;
+            for (opcode, payload) in stream.frames(&peer.read(400)) {
+                match opcode {
+                    1 => {
+                        assert!(payload.starts_with(br#"["EVENT","h","#));
+                        events += 1;
+                    }
+                    9 => {
+                        pings += 1;
+                        peer.input.extend(client_frame(10, &payload));
+                    }
+                    _ => panic!("unexpected frame {opcode}"),
+                }
+            }
+        }
+        assert!(pings >= 3);
+        assert!((1..100).contains(&events));
+        assert_eq!(net.clients[0].drain_deadline, None);
+    }
+
+    #[test]
+    fn close_sent_while_output_waits_drops_the_backlog() {
+        let mut net = replay();
+        let peer = &mut net.clients[0].peer;
+        peer.input.extend(text(r#"["CLOSE","h"]"#));
+        peer.input.extend(text(r#"["REQ","after",{"ids":[]}]"#));
+        net.service(1_000, NOW);
+        let mut stream = Stream::default();
+        let mut replies = Vec::new();
+        loop {
+            let data = net.clients[0].peer.read(64 * 1024);
+            if data.is_empty() {
+                break;
+            }
+            replies.extend(stream.frames(&data).into_iter().map(|(opcode, payload)| {
+                assert_eq!(opcode, 1);
+                String::from_utf8(payload).unwrap()
+            }));
+            net.service(2_000, NOW);
+        }
+        let (last, history) = replies.split_last().unwrap();
+        assert_eq!(last, r#"["EOSE","after"]"#);
+        // Only the send queue and the already serialized refill preceded the CLOSE.
+        assert!(history.len() <= 6);
+        assert!(history.iter().all(|r| r.starts_with(r#"["EVENT","h","#)));
+    }
+
+    #[test]
+    fn busy_client_takes_a_bounded_share_of_each_pass() {
+        let mut net = Net::new();
+        net.accept(Buffer::new(UPGRADE), 0);
+        net.service(0, NOW);
+        let pong = client_frame(10, b"");
+        net.clients[0].peer.input = pong.repeat(3 * MESSAGES_PER_PASS);
+        let mut other = Buffer::new(b"GET / HTTP/1.1\r\n\r\n");
+        other.allow_close = false;
+        net.accept(other, 0);
+        assert_eq!(net.service(1, NOW), Some(1));
+        assert_eq!(
+            net.clients[0].peer.input.len(),
+            2 * MESSAGES_PER_PASS * pong.len()
+        );
+        assert!(net.clients[1].peer.output.ends_with(b"Hello, world!\n"));
     }
 }
