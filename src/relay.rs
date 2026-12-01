@@ -17,6 +17,8 @@ const MAX_EVENTS: usize = 4096;
 const MAX_RESIDENT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SUBSCRIPTIONS: usize = 16;
 const MAX_FILTER_BYTES: usize = 128 * 1024;
+// A filter returns at most this many stored events, with or without its own `limit`.
+const MAX_FILTER_LIMIT: usize = 500;
 const MAX_REPLIES: usize = 512;
 const MAX_REPLY_BYTES: usize = 2 * 1024 * 1024;
 const LIVE_RESERVE_REPLIES: usize = 32;
@@ -640,7 +642,10 @@ impl Relay {
                     after: None,
                     remaining: filters
                         .iter()
-                        .map(|f| f.limit.unwrap_or(usize::MAX))
+                        .map(|f| {
+                            f.limit
+                                .map_or(MAX_FILTER_LIMIT, |n| n.min(MAX_FILTER_LIMIT))
+                        })
                         .collect(),
                     admitted_before: self.admitted,
                 };
@@ -884,6 +889,22 @@ mod tests {
         }
     }
 
+    // Events 1..=n spread round-robin over `classes` regular kinds, and one
+    // filter per kind, so a subscription can replay more than a filter's cap.
+    fn admit_spread(relay: &mut Relay, n: usize, classes: usize) {
+        for sequence in 1..=n {
+            relay
+                .admit(event(sequence, 1000 + (sequence % classes) as u16))
+                .unwrap();
+        }
+    }
+
+    fn spread(classes: usize) -> Vec<Filter> {
+        (0..classes as u16)
+            .map(|class| kinds(&[1000 + class], None))
+            .collect()
+    }
+
     // The budget holds exactly the stored events once no delivery pins any.
     fn assert_nothing_pinned(relay: &Relay) {
         let stored: usize = relay.store.ids.values().map(|e| e.row.charge).sum();
@@ -894,15 +915,13 @@ mod tests {
     fn replay_pages_the_whole_history_and_leaves_room_for_live_events() {
         let mut relay = Relay::new();
         let stored = MAX_REPLIES + 100;
-        for sequence in 1..=stored {
-            relay.admit(event(sequence, 1)).unwrap();
-        }
+        admit_spread(&mut relay, stored, 2);
         let reader = relay.connect().unwrap();
         let writer = relay.connect().unwrap();
-        relay.handle(reader, Command::Req("s".into(), vec![Filter::default()]));
+        relay.handle(reader, Command::Req("s".into(), spread(2)));
         // Only one queue's worth of history is pinned at a time.
         assert!(relay.sessions[&reader].queue.len() <= MAX_REPLIES - LIVE_RESERVE_REPLIES);
-        relay.handle(writer, Command::Event(event(stored + 1, 1)));
+        relay.handle(writer, Command::Event(event(stored + 1, 1000)));
         let replies = drain(&mut relay, reader);
         let (events, complete) = received(&replies, "s");
         assert!(complete);
@@ -914,19 +933,56 @@ mod tests {
     }
 
     #[test]
-    fn back_to_back_requests_each_get_their_whole_history() {
+    fn each_filter_returns_at_most_the_newest_500_events() {
         let mut relay = Relay::new();
-        for sequence in 1..=600 {
-            relay
-                .admit(event(sequence, 1 + (sequence % 2) as u16))
-                .unwrap();
+        for sequence in 1..=700 {
+            relay.admit(event(sequence, 1)).unwrap();
         }
         let reader = relay.connect().unwrap();
-        relay.handle(reader, Command::Req("odd".into(), vec![kinds(&[2], None)]));
+        for (sub, limit, oldest) in [
+            ("none", None, 201),
+            ("over", Some(1000), 201),
+            ("ten", Some(10), 691),
+        ] {
+            relay.handle(reader, Command::Req(sub.into(), vec![kinds(&[1], limit)]));
+            let replies = drain(&mut relay, reader);
+            assert_eq!(
+                received(&replies, sub),
+                (newest_first(oldest..=700), true),
+                "{sub}"
+            );
+        }
+    }
+
+    #[test]
+    fn filters_in_one_request_are_capped_independently() {
+        let mut relay = Relay::new();
+        admit_spread(&mut relay, 1000, 2);
+        let reader = relay.connect().unwrap();
+        // The even events, all 500 of kind 1000, and the newest 500 of either kind.
+        let filters = vec![kinds(&[1000], None), kinds(&[1000, 1001], None)];
+        relay.handle(reader, Command::Req("s".into(), filters));
+        let replies = drain(&mut relay, reader);
+        let expected: Vec<_> = newest_first(1..=1000)
+            .into_iter()
+            .filter(|&n| n > 500 || n % 2 == 0)
+            .collect();
+        assert_eq!(expected.len(), 750);
+        assert_eq!(received(&replies, "s"), (expected, true));
+    }
+
+    #[test]
+    fn back_to_back_requests_each_get_their_whole_history() {
+        let mut relay = Relay::new();
+        admit_spread(&mut relay, 600, 2);
+        let reader = relay.connect().unwrap();
         relay.handle(
             reader,
-            Command::Req("all".into(), vec![kinds(&[1, 2], Some(550))]),
+            Command::Req("odd".into(), vec![kinds(&[1001], None)]),
         );
+        // Two filters of 275 each make 550, more than a page.
+        let newest = vec![kinds(&[1000], Some(275)), kinds(&[1001], Some(275))];
+        relay.handle(reader, Command::Req("all".into(), newest));
         let replies = drain(&mut relay, reader);
         let odd: Vec<_> = (1..=600).rev().filter(|n| n % 2 == 1).collect();
         assert_eq!(received(&replies, "odd"), (odd, true));
@@ -936,15 +992,13 @@ mod tests {
     #[test]
     fn request_behind_a_full_queue_still_gets_its_whole_history() {
         let mut relay = Relay::new();
-        for sequence in 1..=1000 {
-            relay.admit(event(sequence, 1)).unwrap();
-        }
+        admit_spread(&mut relay, 1000, 2);
         let reader = relay.connect().unwrap();
-        relay.handle(reader, Command::Req("big".into(), vec![Filter::default()]));
+        relay.handle(reader, Command::Req("big".into(), spread(2)));
         assert!(relay.next(reader).unwrap().is_some());
         relay.handle(
             reader,
-            Command::Req("late".into(), vec![kinds(&[1], Some(300))]),
+            Command::Req("late".into(), vec![kinds(&[1000, 1001], Some(300))]),
         );
         let replies = drain(&mut relay, reader);
         assert_eq!(received(&replies, "big"), (newest_first(1..=999), true));
@@ -954,12 +1008,10 @@ mod tests {
     #[test]
     fn replaying_subscriptions_take_turns() {
         let mut relay = Relay::new();
-        for sequence in 1..=2000 {
-            relay.admit(event(sequence, 1)).unwrap();
-        }
+        admit_spread(&mut relay, 2000, 4);
         let reader = relay.connect().unwrap();
         for sub in ["a", "b", "c"] {
-            relay.handle(reader, Command::Req(sub.into(), vec![Filter::default()]));
+            relay.handle(reader, Command::Req(sub.into(), spread(4)));
         }
         let replies = drain(&mut relay, reader);
         let first = |sub: &str| replies.iter().position(|(s, _)| s == sub).unwrap();
@@ -1028,7 +1080,9 @@ mod tests {
         let mut relay = Relay::new();
         // Every 30th event is kind 1, the rest kind 2.
         let kind = |n: usize| if n.is_multiple_of(30) { 1 } else { 2 };
-        for sequence in 1..=600 {
+        // 500 events: "all" replays the whole history within its cap, and
+        // "spent" replays 494, more than a page.
+        for sequence in 1..=MAX_FILTER_LIMIT {
             relay.admit(event(sequence, kind(sequence))).unwrap();
         }
         let reader = relay.connect().unwrap();
@@ -1044,7 +1098,7 @@ mod tests {
         for live in [event(0, 1), event(1000, 1), event(1001, 20001)] {
             relay.handle(writer, Command::Event(live));
         }
-        let mut replies = vec![(String::from("spent"), Some(600))];
+        let mut replies = vec![(String::from("spent"), Some(500))];
         replies.extend(drain(&mut relay, reader));
 
         let (all, complete) = received(&replies, "all");
@@ -1052,24 +1106,24 @@ mod tests {
         let mut history: Vec<_> = all
             .iter()
             .copied()
-            .filter(|&n| (1..=600).contains(&n))
+            .filter(|&n| (1..=500).contains(&n))
             .collect();
-        assert_eq!(history, newest_first(1..=600));
+        assert_eq!(history, newest_first(1..=500));
         for live in [0, 1000, 1001] {
             assert_eq!(all.iter().filter(|&&n| n == live).count(), 1, "{live}");
         }
-        assert_eq!(all.len(), 603);
+        assert_eq!(all.len(), 503);
 
         let (spent, complete) = received(&replies, "spent");
         assert!(complete);
         history = spent
             .iter()
             .copied()
-            .filter(|&n| (1..=600).contains(&n))
+            .filter(|&n| (1..=500).contains(&n))
             .collect();
-        let kind_one = (1..=600usize).rev().filter(|&n| kind(n) == 1).take(10);
+        let kind_one = (1..=500usize).rev().filter(|&n| kind(n) == 1).take(10);
         let mut expected: Vec<_> = kind_one
-            .chain((1..=600).filter(|&n| kind(n) == 2))
+            .chain((1..=500).filter(|&n| kind(n) == 2))
             .collect();
         expected.sort_unstable_by(|a, b| b.cmp(a));
         assert_eq!(
@@ -1080,16 +1134,15 @@ mod tests {
             assert_eq!(spent.iter().filter(|&&n| n == live).count(), 1, "{live}");
         }
         assert_eq!(spent.len(), expected.len() + 2);
+        assert!(expected.len() > REPLAY_REPLIES);
     }
 
     #[test]
     fn close_during_replay_stops_it_and_frees_its_state() {
         let mut relay = Relay::new();
-        for sequence in 1..=1000 {
-            relay.admit(event(sequence, 1)).unwrap();
-        }
+        admit_spread(&mut relay, 1000, 2);
         let reader = relay.connect().unwrap();
-        relay.handle(reader, Command::Req("s".into(), vec![Filter::default()]));
+        relay.handle(reader, Command::Req("s".into(), spread(2)));
         assert!(relay.next(reader).unwrap().is_some());
         relay.handle(reader, Command::Close("s".into()));
         assert!(relay.next(reader).unwrap().is_none());
@@ -1098,7 +1151,7 @@ mod tests {
         assert_eq!((session.queued_bytes, session.filter_bytes), (0, 0));
         assert_nothing_pinned(&relay);
         // Reusing the ID starts a fresh replay.
-        relay.handle(reader, Command::Req("s".into(), vec![Filter::default()]));
+        relay.handle(reader, Command::Req("s".into(), spread(2)));
         let replies = drain(&mut relay, reader);
         assert_eq!(received(&replies, "s"), (newest_first(1..=1000), true));
     }
@@ -1107,7 +1160,7 @@ mod tests {
     fn replacement_during_replay_sends_each_version_at_most_once() {
         let mut relay = Relay::new();
         let replaceable = |sequence: usize, author: usize| {
-            let mut row = event(sequence, 10002);
+            let mut row = event(sequence, 10002 + (author % 2) as u16);
             row.pubkey = format!("{author:064x}");
             row
         };
@@ -1116,7 +1169,8 @@ mod tests {
         }
         let reader = relay.connect().unwrap();
         let writer = relay.connect().unwrap();
-        relay.handle(reader, Command::Req("s".into(), vec![Filter::default()]));
+        let filters = vec![kinds(&[10002], None), kinds(&[10003], None)];
+        relay.handle(reader, Command::Req("s".into(), filters));
         // Replace one event already queued and one the walk has not reached.
         relay.handle(writer, Command::Event(replaceable(2000, 990)));
         relay.handle(writer, Command::Event(replaceable(2001, 5)));
