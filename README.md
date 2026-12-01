@@ -10,7 +10,19 @@ On x86_64 Linux with Nix flakes enabled, run the following command from the repo
 nix run
 ```
 
-The guest configures its IPv4 address, netmask and default gateway over DHCP and prints the leased address on the console. There is no static address configuration, so the guest's network must offer DHCP. QEMU starts with 256 MiB of RAM, serves the lease from its user-mode network and forwards the host's loopback port 8080 to guest TCP port 80. Clients connect to `ws://127.0.0.1:8080/`. Set `PORT` to use another host port. A plain HTTP GET on the same path returns `Hello, world!` and a newline for health checks.
+QEMU starts with 256 MiB of RAM, serves a DHCP lease from its user-mode network and forwards the host's loopback port 8080 to guest TCP port 80. Clients connect to `ws://127.0.0.1:8080/`. Set `PORT` to use another host port. A plain HTTP GET on the same path returns `Hello, world!` and a newline for health checks. QEMU's user-mode network cannot forward ports over IPv6, so set `NET=passt` to run the guest behind [passt](https://passt.top/) instead. It advertises the prefix fd00::/64 and forwards the same port on `[::1]` as well, so clients can also connect to `ws://[::1]:8080/`.
+
+## Networking
+
+The relay listens on port 80 over IPv4 and IPv6 alike. The guest configures its IPv4 address, netmask and default gateway over DHCP, so the network must offer DHCP. For IPv6 it takes a link-local address from its MAC address and sends router solicitations. A router advertisement of a /64 prefix with the autonomous flag gives the guest a global address made of that prefix and the modified EUI-64 identifier of its MAC address, and the advertising router becomes its default gateway. For example, MAC address 52:54:00:12:34:56 and prefix 2001:db8:1:2::/64 give 2001:db8:1:2:5054:ff:fe12:3456. The guest keeps one autoconfigured address and one default router. When a router withdraws the prefix, lwIP deprecates the address and keeps it valid for the shorter of its remaining lifetime and two hours, following [RFC 4862 §5.5.3](https://www.rfc-editor.org/rfc/rfc4862#section-5.5.3). It performs no duplicate address detection and has no DHCPv6 client.
+
+Where the network sends no router advertisements, or expects an address that the advertised prefix does not produce, the kernel parameter `nostros.ipv6=<address>/<prefix>,<gateway>` sets the IPv6 address and default gateway and turns router discovery off. The gateway must be link-local or inside the prefix. DHCP still configures IPv4. Pass the parameter after `--` when running in QEMU:
+
+```sh
+NET=passt GUEST_IPV6=2001:db8::10 nix run . -- -append 'nostros.ipv6=2001:db8::10/64,fe80::1'
+```
+
+`GUEST_IPV6` tells passt which guest address to forward `[::1]` to, and passt routes from fe80::1. The console shows each address as it is configured, and IPv6 addresses again when they expire. An invalid parameter is reported on the console, and router discovery runs instead.
 
 With the Nostr CLI `nak` installed, publish a signed note and read it back from a second terminal.
 
@@ -50,7 +62,7 @@ Each history query walks events from newest to oldest, applies each filter's own
 
 History enters the outgoing queue a page at a time as the client reads, so a long replay holds only a queue's worth of events awaiting delivery. Each query returns every matching retained event up to each filter's `limit`, however many other queries on the connection are still replaying; those queries take turns at the room in the queue. A filter without `limit` returns at most the 500 newest matching retained events, and a larger `limit` is lowered to 500, as strfry does with its default `maxFilterLimit`. A request with several filters can return more, since each filter has its own cap and each event is sent once. The relay keeps 32 messages and 128 KiB of the queue free for live traffic. If a live reader exhausts its outgoing queue, the relay closes that connection so the client can resubscribe and request missed history.
 
-One lwIP listener serves port 80. Its accept callback hands each new connection to the relay. Plain HTTP requests can still be served when all 32 WebSocket sessions are open. lwIP reserves a shared pool of TCP control blocks and segment descriptors. It allocates packet data as bytes arrive or enter the send queue. Each slow reader can hold its outgoing queue, one refill of up to 16 KiB plus one message taken from it, and up to 64 KiB of data in the TCP send queue. The relay keeps reading a connection's input while its replies wait, so a slow reader can still answer pings and send `CLOSE`, which drops the replies queued for that subscription. Waiting pings and pongs add at most one frame each, and replies to commands sent meanwhile join the outgoing queue and its limits. Each pass of the event loop handles at most 16 messages per connection, so one busy client cannot hold up the others. The server pings each session every 60 seconds and closes it when no pong arrives within the next 60 seconds. A ping is sent after the current refill, behind the send buffer, so a reader that cannot take that much within 60 seconds is closed as well. Once the relay has closed a connection, its remaining output gets 10 seconds to drain before the socket is reset, so a client that stops reading loses its session within about two minutes and ten seconds. To serve `wss://`, terminate TLS at a reverse proxy and forward WebSocket upgrades to the guest's `/`. Configure the proxy to allow long-lived connections and preserve text frames.
+One lwIP listener serves port 80 over both IP families. Its accept callback hands each new connection to the relay. Plain HTTP requests can still be served when all 32 WebSocket sessions are open. lwIP reserves a shared pool of TCP control blocks and segment descriptors. It allocates packet data as bytes arrive or enter the send queue. Each slow reader can hold its outgoing queue, one refill of up to 16 KiB plus one message taken from it, and up to 64 KiB of data in the TCP send queue. The relay keeps reading a connection's input while its replies wait, so a slow reader can still answer pings and send `CLOSE`, which drops the replies queued for that subscription. Waiting pings and pongs add at most one frame each, and replies to commands sent meanwhile join the outgoing queue and its limits. Each pass of the event loop handles at most 16 messages per connection, so one busy client cannot hold up the others. The server pings each session every 60 seconds and closes it when no pong arrives within the next 60 seconds. A ping is sent after the current refill, behind the send buffer, so a reader that cannot take that much within 60 seconds is closed as well. Once the relay has closed a connection, its remaining output gets 10 seconds to drain before the socket is reset, so a client that stops reading loses its session within about two minutes and ten seconds. To serve `wss://`, terminate TLS at a reverse proxy and forward WebSocket upgrades to the guest's `/`. Configure the proxy to allow long-lived connections and preserve text frames.
 
 ## Build and test
 
@@ -58,7 +70,7 @@ One lwIP listener serves port 80. Its accept callback hands each new connection 
 
 The kernel uses Rust's `core` and `alloc` and links lwIP's C implementation. The guest test client runs on the host and uses `std`. Both Cargo packages build without external crates. The flake supplies the Rust toolchain, Unikraft, lwIP and QEMU.
 
-Run `nix flake check` for the full suite, or `nix develop -c cargo test --frozen --release --lib` for the unit tests alone. The Rust unit tests cover the BIP-340 verification vectors, protocol handling and connection state transitions. The integration tests in `tests/guest` boot a fresh kernel per test and connect over TCP. They replay events signed with rust-nostr, sign larger events with a fixed test key, and check publishing, history queries including concurrent ones, live delivery, connection limits, back-to-back HTTP requests, slow readers, closing a subscriber whose outgoing queue overflows and loss of history after a restart.
+Run `nix flake check` for the full suite, or `nix develop -c cargo test --frozen --release --lib` for the unit tests alone. The Rust unit tests cover the BIP-340 verification vectors, protocol handling and connection state transitions. The integration tests in `tests/guest` boot a fresh kernel per test and connect over TCP. The passt tests publish and read back events at both an autoconfigured and a static IPv6 address. They also hold 64 HTTP connections open across IPv4 and IPv6 and check that every client receives its response after closing its write side. They replay events signed with rust-nostr, sign larger events with a fixed test key, and check publishing, history queries including concurrent ones, live delivery, connection limits, back-to-back HTTP requests, slow readers, closing a subscriber whose outgoing queue overflows and loss of history after a restart.
 
 To measure event verification, JSON parsing and encoding, and WebSocket decoding on the host, run the release benchmark. It reports the median of five timed batches in nanoseconds per operation.
 
@@ -68,10 +80,17 @@ nix develop -c cargo test --frozen --release --lib relay_paths_benchmark -- --ig
 
 ## Boot from an ISO
 
-`nix build .#iso` writes a live ISO to `result/nostros.iso`. Limine boots the kernel from it under BIOS or UEFI, and `nix flake check` boots it from a virtual CD-ROM both ways and checks the HTTP response. A VPS that starts custom images from an ISO can run it directly if the virtual machine provides:
+`nix build .#iso` writes a live ISO to `result/nostros.iso`. Limine boots the kernel from it under BIOS or UEFI, and `nix flake check` boots it from a virtual CD-ROM both ways and checks the HTTP response. The boot menu has no timeout, so a kernel parameter has to be built into the ISO. This writes an ISO with a static IPv6 address to `result/nostros.iso`, and `nix flake check` boots one built this way and reaches it over IPv6:
+
+```sh
+nix build --impure --expr '(builtins.getFlake (toString ./.)).lib.isoWith "nostros.ipv6=2001:db8::10/64,fe80::1"'
+```
+
+A VPS that starts custom images from an ISO can run it directly if the virtual machine provides:
 
 - an x86_64 KVM guest with at least 128 MiB of RAM (256 MiB is tested), of which the relay heap takes 102 MiB;
 - a VirtIO PCI network adapter with the legacy interface, as QEMU's default transitional device offers;
-- an IPv4 address over DHCP, since the guest has no static or IPv6 configuration.
+- an IPv4 address over DHCP, since the guest has no static IPv4 configuration;
+- for IPv6, router advertisements of a /64 prefix with the autonomous flag, or an address and gateway built into the ISO with `nostros.ipv6=`.
 
-Keep the ISO attached across reboots. The relay listens on port 80 of the leased address and prints it on the serial console.
+Keep the ISO attached across reboots. The relay listens on port 80 of each address and prints them on the serial console.
