@@ -1,165 +1,124 @@
-use nostr::{ClientMessage, EventBuilder, Filter, JsonUtil, Keys, RelayMessage, SubscriptionId};
-use serde_json::json;
-use tungstenite::Message;
-
-use crate::wire::{Ws, assert_reason, connect, publish, receive, send, subscribe};
-use crate::{Guest, event, now};
+use crate::Guest;
+use crate::fixture::{array, event, quoted};
+use crate::wire::{Reply, assert_reason, connect, publish, receive, send, subscribe};
 
 #[test]
 fn event_validation() {
     let guest = Guest::boot();
     let mut ws = connect(&guest);
-    let keys = Keys::generate();
-    let signed = event(
-        &keys,
-        "雪🌍 /<>&\u{2028}\n\"\\\r\t\u{8}\u{c}",
-        1,
-        json!([["t", "é"], ["alt"]]),
-        now(),
-    );
+    let signed = event("validation");
     for (field, value) in [
-        ("sig", json!("00".repeat(64))),
-        ("pubkey", json!(keys.public_key().to_hex().to_uppercase())),
-        ("content", json!("tampered")),
-        ("tags", json!([["t", 0]])),
-        ("kind", json!(65536)),
-        ("kind", json!(true)),
+        ("sig", quoted(&"00".repeat(64))),
+        ("pubkey", signed.field("pubkey").to_uppercase()),
+        ("content", quoted("tampered")),
+        ("tags", r#"[["t",0]]"#.into()),
+        ("kind", "65536".into()),
+        ("kind", "true".into()),
     ] {
         let mut invalid = signed.clone();
-        invalid[field] = value;
+        invalid.set(field, value);
         publish(&mut ws, &invalid, Some(false));
     }
 
-    let filters = [json!({"ids": [signed["id"]]})];
-    assert!(subscribe(&mut ws, "history", &filters).is_empty());
-    send(&mut ws, json!(["CLOSE", "history"]));
+    let filter = signed.id_filter();
+    assert!(subscribe(&mut ws, "history", &[&filter]).is_empty());
+    send(&mut ws, r#"["CLOSE","history"]"#);
     publish(&mut ws, &signed, Some(true));
-    assert_eq!(subscribe(&mut ws, "history", &filters), [signed]);
+    assert_eq!(subscribe(&mut ws, "history", &[&filter]), [signed]);
 }
 
 #[test]
 fn future_event() {
     let guest = Guest::boot();
     let mut ws = connect(&guest);
-    let future = event(
-        &Keys::generate(),
-        "future note",
-        1,
-        json!([]),
-        now() + 86_400,
-    );
+    let future = event("future");
     publish(&mut ws, &future, Some(false));
-    assert!(subscribe(&mut ws, "future", &[json!({"ids": [future["id"]]})]).is_empty());
+    assert!(subscribe(&mut ws, "future", &[&future.id_filter()]).is_empty());
 }
 
 #[test]
 fn history_filters() {
     let guest = Guest::boot();
     let mut ws = connect(&guest);
-    let keys = Keys::generate();
-    let author = keys.public_key().to_hex();
-    let timestamp = now() - 60;
-    let reference = "ab".repeat(32);
-    let recipient = Keys::generate().public_key().to_hex();
-    let tags = json!([
-        ["Z", "topic", "hint"],
-        ["t", "one"],
-        ["t", "two"],
-        ["e", reference],
-        ["p", recipient],
-    ]);
-    let older = event(&keys, "older", 1, tags.clone(), timestamp);
-    let mut tied = [
-        event(&keys, "first", 1, tags.clone(), timestamp + 1),
-        event(&keys, "second", 1, tags, timestamp + 1),
-    ];
-    tied.sort_by(|a, b| a["id"].as_str().unwrap().cmp(b["id"].as_str().unwrap()));
-    let other = event(&keys, "another kind", 1234, json!([]), timestamp + 2);
+    let older = event("older");
+    let mut tied = [event("first"), event("second")];
+    tied.sort_by(|a, b| a.field("id").cmp(b.field("id")));
+    let other = event("other-kind");
     for note in [&tied[1], &older, &tied[0], &other] {
         publish(&mut ws, note, Some(true));
     }
 
-    let combined = json!({
-        "authors": [author], "kinds": [1], "#Z": ["topic"], "#t": ["absent", "two"],
-        "#p": [recipient], "#e": [reference], "since": timestamp + 1, "until": timestamp + 1,
-    });
-    assert_eq!(subscribe(&mut ws, "q", &[combined]), tied);
+    let author = older.field("pubkey");
+    let timestamp = tied[0].field("created_at");
+    let tags = array(older.field("tags"));
+    let reference = array(tags[3])[1];
+    let recipient = array(tags[4])[1];
+    let combined = format!(
+        r##"{{"authors":[{author}],"kinds":[1],"#Z":["topic"],"#t":["absent","two"],"#p":[{recipient}],"#e":[{reference}],"since":{timestamp},"until":{timestamp}}}"##
+    );
+    assert_eq!(subscribe(&mut ws, "q", &[&combined]), tied);
+    let later = crate::json::Parser::new(other.field("created_at"))
+        .integer::<u64>()
+        .unwrap()
+        + 1;
     for (field, value) in [
-        ("ids", json!([])),
-        ("authors", json!([])),
-        ("kinds", json!([])),
-        ("#t", json!([])),
-        ("#Z", json!(["hint"])),
-        ("#z", json!(["topic"])),
-        ("since", json!(timestamp + 3)),
+        ("ids", "[]"),
+        ("authors", "[]"),
+        ("kinds", "[]"),
+        ("#t", "[]"),
+        ("#Z", r#"["hint"]"#),
+        ("#z", r#"["topic"]"#),
+        ("since", &later.to_string()),
     ] {
-        let mut filter = json!({"authors": [author]});
-        filter[field] = value;
-        assert!(subscribe(&mut ws, "q", &[filter]).is_empty(), "{field}");
+        let filter = if field == "authors" {
+            r#"{"authors":[]}"#.to_owned()
+        } else {
+            format!(r#"{{"authors":[{author}],"{field}":{value}}}"#)
+        };
+        assert!(subscribe(&mut ws, "q", &[&filter]).is_empty(), "{field}");
     }
 
-    let overlapping = [
-        json!({"authors": [author], "kinds": [1], "limit": 1}),
-        json!({"authors": [author], "limit": 2}),
-    ];
+    let first_filter = format!(r#"{{"authors":[{author}],"kinds":[1],"limit":1}}"#);
+    let second_filter = format!(r#"{{"authors":[{author}],"limit":2}}"#);
     assert_eq!(
-        subscribe(&mut ws, "q", &overlapping),
+        subscribe(&mut ws, "q", &[&first_filter, &second_filter]),
         [other, tied[0].clone()]
     );
-    let live_only = json!({"authors": [author], "limit": 0});
+    let live_only = format!(r#"{{"authors":[{author}],"limit":0}}"#);
     assert_eq!(
-        subscribe(
-            &mut ws,
-            "q",
-            &[live_only.clone(), json!({"ids": [older["id"]]})]
-        ),
+        subscribe(&mut ws, "q", &[&live_only, &older.id_filter()]),
         [older]
     );
-    assert!(subscribe(&mut ws, "q", &[live_only]).is_empty());
+    assert!(subscribe(&mut ws, "q", &[&live_only]).is_empty());
 }
 
 #[test]
 fn replacement() {
     let guest = Guest::boot();
     let mut ws = connect(&guest);
-    let keys = Keys::generate();
-    let timestamp = now() - 60;
     for kind in [0, 3, 19999, 30000] {
-        let tags = if kind == 30000 {
-            json!([["d", "article"]])
-        } else {
-            json!([])
-        };
-        let revision = |name: &str, ts| {
-            let content = if kind == 0 {
-                json!({"name": name}).to_string()
-            } else {
-                name.to_owned()
-            };
-            event(&keys, &content, kind, tags.clone(), ts)
-        };
-        let old = revision("old", timestamp);
-        let mut tied = [revision("a", timestamp + 1), revision("b", timestamp + 1)];
-        tied.sort_by(|a, b| a["id"].as_str().unwrap().cmp(b["id"].as_str().unwrap()));
+        let revision = |name: &str| event(&format!("{kind}-{name}"));
+        let old = revision("old");
+        let mut tied = [revision("a"), revision("b")];
+        tied.sort_by(|a, b| a.field("id").cmp(b.field("id")));
         for note in [&old, &tied[1], &tied[0]] {
             publish(&mut ws, note, Some(true));
         }
         publish(&mut ws, &old, None);
-        let mut query = json!({"kinds": [kind], "authors": [keys.public_key().to_hex()]});
-        assert_eq!(
-            subscribe(&mut ws, "latest", std::slice::from_ref(&query)),
-            tied[..1]
-        );
-        send(&mut ws, json!(["CLOSE", "latest"]));
+        let author = old.field("pubkey");
+        let query = format!(r#"{{"kinds":[{kind}],"authors":[{author}]}}"#);
+        assert_eq!(subscribe(&mut ws, "latest", &[&query]), tied[..1]);
+        send(&mut ws, r#"["CLOSE","latest"]"#);
         if kind == 30000 {
-            let separate = event(&keys, "other", kind, json!([["d", "different"]]), timestamp);
+            let separate = event("separate");
             publish(&mut ws, &separate, Some(true));
             assert_eq!(
-                subscribe(&mut ws, "address", std::slice::from_ref(&query)),
+                subscribe(&mut ws, "address", &[&query]),
                 [tied[0].clone(), separate.clone()]
             );
-            query["#d"] = json!(["different"]);
-            assert_eq!(subscribe(&mut ws, "address", &[query]), [separate]);
+            let query =
+                format!(r##"{{"kinds":[{kind}],"authors":[{author}],"#d":["different"]}}"##);
+            assert_eq!(subscribe(&mut ws, "address", &[&query]), [separate]);
         }
     }
 }
@@ -168,60 +127,40 @@ fn replacement() {
 fn invalid_requests() {
     let guest = Guest::boot();
     let mut ws = connect(&guest);
-    ws.send(Message::text("not JSON")).unwrap();
-    assert_eq!(receive(&mut ws)[0], "NOTICE");
-    send(&mut ws, json!(["UNKNOWN"]));
-    assert_eq!(receive(&mut ws)[0], "NOTICE");
+    for bad in ["not JSON", r#"["UNKNOWN"]"#] {
+        send(&mut ws, bad);
+        assert!(matches!(receive(&mut ws), Reply::Notice(_)));
+    }
     for field in ["ids", "authors", "#e", "#p"] {
         for invalid in ["a".repeat(63), "A".repeat(64)] {
-            send(&mut ws, json!(["REQ", "bad", {field: [invalid]}]));
+            send(
+                &mut ws,
+                &format!(r#"["REQ","bad",{{"{field}":["{invalid}"]}}]"#),
+            );
             let reply = receive(&mut ws);
-            assert_eq!(reply[0], "CLOSED");
-            assert_eq!(reply[1], "bad");
-            assert_reason(&reply[2]);
+            let Reply::Closed(sub, reason) = reply else {
+                panic!("expected CLOSED, got {reply:?}")
+            };
+            assert_eq!(sub, "bad");
+            assert_reason(&reason);
         }
     }
-    assert!(subscribe(&mut ws, "valid", &[json!({"limit": 0})]).is_empty());
+    assert!(subscribe(&mut ws, "valid", &[r#"{"limit":0}"#]).is_empty());
 }
 
 #[test]
 fn rust_nostr_client_round_trip() {
-    fn read_message(ws: &mut Ws) -> RelayMessage<'static> {
-        let Message::Text(text) = ws.read().unwrap() else {
-            panic!("Expected a Nostr text frame");
-        };
-        RelayMessage::from_json(text.as_bytes()).unwrap()
-    }
-    let guest = Guest::boot();
-    let keys = Keys::generate();
-    let signed = EventBuilder::text_note("rust-nostr interop")
-        .sign_with_keys(&keys)
-        .unwrap();
-    let mut writer = connect(&guest);
-    writer
-        .send(Message::text(
-            ClientMessage::event(signed.clone()).as_json(),
-        ))
-        .unwrap();
-    let response = read_message(&mut writer);
-    assert!(
-        matches!(response, RelayMessage::Ok { event_id, status: true, .. } if event_id == signed.id)
-    );
-
-    let mut reader = connect(&guest);
-    let sub = SubscriptionId::new("lookup");
-    let request = ClientMessage::req(sub.clone(), vec![Filter::new().id(signed.id)]);
-    reader.send(Message::text(request.as_json())).unwrap();
-    let response = read_message(&mut reader);
-    let RelayMessage::Event {
-        subscription_id,
-        event,
-    } = response
-    else {
-        panic!("Expected the published event, got {response:?}");
+    // Replay client requests and compare replies with a transcript from rust-nostr 0.44.8.
+    let lines: Vec<_> = include_str!("data/rust-nostr.jsonl").lines().collect();
+    let [publish, ok, request, event, eose] = lines[..] else {
+        panic!("invalid transcript")
     };
-    assert_eq!(*subscription_id, sub);
-    event.verify().unwrap();
-    assert_eq!(*event, signed);
-    assert_eq!(read_message(&mut reader), RelayMessage::eose(sub));
+    let guest = Guest::boot();
+    let mut writer = connect(&guest);
+    send(&mut writer, publish);
+    assert_eq!(receive(&mut writer), Reply::parse(ok));
+    let mut reader = connect(&guest);
+    send(&mut reader, request);
+    assert_eq!(receive(&mut reader), Reply::parse(event));
+    assert_eq!(receive(&mut reader), Reply::parse(eose));
 }

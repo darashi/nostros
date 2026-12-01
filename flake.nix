@@ -35,8 +35,7 @@
         version = "0.1.0";
         src = unikraft;
         patches = [ ./patches/unikraft-pic-cascade.patch ];
-        cargoDeps = pkgs.rustPlatform.importCargoLock { lockFile = ./Cargo.lock; };
-        nativeBuildInputs = with pkgs; [ rust rustPlatform.cargoSetupHook bison flex inetutils perl python3 unzip wget which ];
+        nativeBuildInputs = with pkgs; [ rust bison flex inetutils perl python3 unzip wget which ];
         # Unikraft 0.21 uses pre-C23 declarations for its constructor table.
         UK_CFLAGS = "-std=gnu17";
         UK_ASFLAGS = "-Wa,--noexecstack";
@@ -44,7 +43,6 @@
         # Unikraft has already stripped and wrapped the kernel for Multiboot.
         dontFixup = true;
         postPatch = ''
-          ln -s ${./Cargo.lock} Cargo.lock
           patchShebangs support
         '';
         buildPhase = ''
@@ -79,12 +77,11 @@
       };
       checks.${system}.http = pkgs.stdenv.mkDerivation {
         name = "nostros-relay-tests";
-        src = ./tests/guest;
-        cargoDeps = pkgs.rustPlatform.importCargoLock { lockFile = ./tests/guest/Cargo.lock; };
-        nativeBuildInputs = [ rust pkgs.rustPlatform.cargoSetupHook ];
+        src = self;
+        nativeBuildInputs = [ rust ];
         NOSTROS_RUNNER = "${runner}/bin/run-nostros";
         buildPhase = ''
-          cargo test --frozen --release --test relay -- --test-threads=2
+          cargo test --manifest-path tests/guest/Cargo.toml --frozen --release --test relay -- --test-threads=2
         '';
         installPhase = ''touch "$out"'';
       };

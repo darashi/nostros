@@ -1,23 +1,27 @@
+extern crate alloc;
+
 mod events;
+mod fixture;
+#[path = "../../src/json.rs"]
+mod json;
 mod live;
 mod wire;
 
 use std::env;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Seek};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::os::unix::fs::OpenOptionsExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-use nostr::{Keys, Kind, Tag, Timestamp, UnsignedEvent};
-use serde_json::{Value, json};
-use tempfile::NamedTempFile;
+use std::time::{Duration, Instant};
 
 struct Guest {
     addr: SocketAddr,
     process: Child,
-    serial: NamedTempFile,
+    serial: File,
 }
 
 impl Guest {
@@ -31,12 +35,12 @@ impl Guest {
             .unwrap();
         let runner =
             env::var_os("NOSTROS_RUNNER").expect("run the guest tests with nix flake check");
-        let serial = NamedTempFile::new().expect("create QEMU log");
+        let serial = serial_log();
         let process = Command::new(runner)
             .env("PORT", addr.port().to_string())
             .stdin(Stdio::null())
-            .stdout(serial.as_file().try_clone().unwrap())
-            .stderr(serial.as_file().try_clone().unwrap())
+            .stdout(serial.try_clone().unwrap())
+            .stderr(serial.try_clone().unwrap())
             .spawn()
             .expect("start QEMU");
         let mut guest = Self {
@@ -60,53 +64,59 @@ impl Guest {
             thread::sleep(Duration::from_millis(100));
         }
     }
-
-    fn url(&self) -> String {
-        format!("ws://{}/", self.addr)
-    }
 }
 
 impl Drop for Guest {
     fn drop(&mut self) {
         let _ = self.process.kill();
         let _ = self.process.wait();
+        let mut log = String::new();
         if thread::panicking()
-            && let Ok(log) = fs::read_to_string(self.serial.path())
+            && self.serial.rewind().is_ok()
+            && self.serial.read_to_string(&mut log).is_ok()
         {
             eprintln!("QEMU serial log for {}:\n{log}", self.addr);
         }
     }
 }
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-}
-
-fn event(keys: &Keys, content: &str, kind: u16, tags: Value, created_at: u64) -> Value {
-    let tags: Vec<Tag> = serde_json::from_value(tags).unwrap();
-    let unsigned = UnsignedEvent::new(
-        keys.public_key(),
-        Timestamp::from_secs(created_at),
-        Kind::from(kind),
-        tags,
-        content,
-    );
-    serde_json::to_value(unsigned.sign_with_keys(keys).unwrap()).unwrap()
+fn serial_log() -> File {
+    // Unlink the log immediately. Its last open file descriptor owns its lifetime.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    loop {
+        let name = format!(
+            "nostros-qemu-{}-{}.log",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let path = env::temp_dir().join(name);
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(file) => {
+                fs::remove_file(path).expect("unlink QEMU log");
+                return file;
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => panic!("create QEMU log: {err}"),
+        }
+    }
 }
 
 #[test]
 fn reboot_clears_history() {
-    let note = event(&Keys::generate(), "before reboot", 1, json!([]), now());
+    let note = fixture::event("before reboot");
     {
         let guest = Guest::boot();
         let mut ws = wire::connect(&guest);
         wire::publish(&mut ws, &note, Some(true));
-        assert_eq!(wire::subscribe(&mut ws, "before", &[json!({})]), [note]);
+        assert_eq!(wire::subscribe(&mut ws, "before", &["{}"]), [note]);
     }
     let rebooted = Guest::boot();
     let mut ws = wire::connect(&rebooted);
-    assert!(wire::subscribe(&mut ws, "after", &[json!({})]).is_empty());
+    assert!(wire::subscribe(&mut ws, "after", &["{}"]).is_empty());
 }

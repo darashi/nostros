@@ -54,4 +54,6 @@ A worker owns each socket. Socket writes have a three-second timeout, and the se
 
 `nix build` writes the bootable kernel to `result/nostros_qemu-x86_64`. Press Ctrl+C in the QEMU terminal to stop a running guest.
 
-Run `nix flake check` for the full Rust test suite, or `nix develop -c cargo test --release --lib` for the relay unit tests alone. The integration tests in `tests/guest` boot a fresh kernel per test and connect over its forwarded TCP port. They use rust-nostr to sign events and check interoperability, and cover live delivery, connection limits and loss of history after a restart.
+The relay and its tests have no external Cargo dependencies. The kernel uses Rust's `core` and `alloc`. The guest test client runs on the host and uses `std`. The flake supplies the Rust toolchain, Unikraft, lwIP and QEMU.
+
+Run `nix flake check` for the full suite, or `nix develop -c cargo test --frozen --release --lib` for the unit tests alone. The unit tests include the BIP-340 verification vectors. The integration tests in `tests/guest` boot a fresh kernel per test and connect over TCP. They replay events signed with rust-nostr and check publishing, history queries, live delivery, connection limits and loss of history after a restart.

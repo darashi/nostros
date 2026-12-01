@@ -10,6 +10,6 @@ UK_ALIBS-y += $(RUST_LIB)
 # ukboot's weak reference alone does not pull main out of a static archive.
 LDFLAGS-y += -Wl,--require-defined=main
 
-$(RUST_LIB): $(APP_BASE)/Cargo.toml $(APP_BASE)/Cargo.lock $(APP_BASE)/.cargo/config.toml $(wildcard $(APP_BASE)/src/*.rs $(APP_BASE)/src/protocol/*.rs)
-	cargo build --config $(APP_BASE)/.cargo/config.toml --manifest-path $(APP_BASE)/Cargo.toml --frozen --release \
+$(RUST_LIB): $(APP_BASE)/Cargo.toml $(APP_BASE)/Cargo.lock $(wildcard $(APP_BASE)/src/*.rs $(APP_BASE)/src/crypto/*.rs)
+	cargo build --manifest-path $(APP_BASE)/Cargo.toml --frozen --release \
 		--target $(RUST_TARGET) --target-dir $(CARGO_OUT)

@@ -1,22 +1,14 @@
-use alloc::vec;
-use embedded_io::ErrorKind;
-use embedded_io_websocket::{
-    FramerError, FramerState, ReadResult, WebSocketCloseStatusCode as Close,
-    WebSocketSendMessageType::Text, WebSocketServer, blocking::Framer,
-};
-use spin::Mutex;
-
 use crate::{
     protocol::{self, Command, Rejection},
     relay::Relay,
-    server::{Socket, http_yield, monotonic_ms, unix_seconds},
+    server::{Socket, SocketError, http_yield, monotonic_ms, unix_seconds},
+    sync::Mutex,
+    websocket::{Frames, Message, ProtocolError, frame},
 };
 
-// A session owns its WebSocket encoder. Only relay state is shared across workers.
+// A session owns its WebSocket connection. Only relay state is shared across workers.
 static RELAY: Mutex<Relay> = Mutex::new(Relay::new());
 pub const POLL_MS: u32 = 50;
-const MAX_MESSAGE: usize = 64 * 1024;
-const WRITE_TIMEOUT_MS: u64 = 3000;
 const PING_INTERVAL_MS: u64 = 60_000;
 const DELIVERY_BATCH: usize = 16;
 const MAX_FUTURE_SECONDS: i64 = 15 * 60;
@@ -57,62 +49,58 @@ impl Session {
         RELAY.lock().connect().map(Self)
     }
 
-    pub fn run(
-        &self,
-        socket: &mut Socket<'_>,
-        websocket: &mut WebSocketServer,
-    ) -> Result<(), FramerError<ErrorKind>> {
+    pub fn run(&self, socket: &mut Socket<'_>) -> Result<(), SocketError> {
+        let mut frames = Frames::default();
         let mut input = [0; 2048];
-        let mut output = [0; 2048];
-        let mut message = vec![0; MAX_MESSAGE];
-        let mut state = FramerState::new();
+        let mut unread = &[][..];
         let mut next_ping = monotonic_ms() + PING_INTERVAL_MS;
+        let mut ping_number = 0u32;
+        let mut awaiting_pong = false;
         let mut rate = RateLimit::new();
 
         loop {
-            let awaiting_pong = state.awaiting_pong();
-            let mut framer = Framer::new(&mut input, &mut state, &mut output, websocket);
-            socket.write_deadline = monotonic_ms() + WRITE_TIMEOUT_MS;
             if monotonic_ms() >= next_ping {
                 if awaiting_pong {
-                    return framer.close(
-                        socket,
-                        Close::EndpointUnavailable,
-                        Some("Ping timed out"),
-                    );
+                    return socket
+                        .write_all(&ProtocolError::new(1001, "Ping timed out").close_frame());
                 }
-                framer.ping(socket)?;
+                ping_number = ping_number.wrapping_add(1);
+                socket.write_all(&frame(9, &ping_number.to_be_bytes()))?;
+                awaiting_pong = true;
                 next_ping = monotonic_ms() + PING_INTERVAL_MS;
             }
 
             // Release the shared lock before serializing a reply or writing to a slow peer.
-            socket.nonblocking_read = false;
+            let mut nonblocking = false;
             for sent in 1..=DELIVERY_BATCH {
                 let next = RELAY.lock().next(self.0);
                 let reply = match next {
                     Ok(Some(reply)) => reply,
                     Ok(None) => break,
                     Err(()) => {
-                        return framer.close(
-                            socket,
-                            Close::PolicyViolation,
-                            Some("Delivery queue full"),
+                        return socket.write_all(
+                            &ProtocolError::new(1008, "Delivery queue full").close_frame(),
                         );
                     }
                 };
-                socket.write_deadline = monotonic_ms() + WRITE_TIMEOUT_MS;
-                framer.write(socket, Text, true, reply.to_json().as_bytes())?;
-                socket.nonblocking_read = sent == DELIVERY_BATCH;
+                socket.write_all(&frame(1, reply.to_json().as_bytes()))?;
+                nonblocking = sent == DELIVERY_BATCH;
             }
 
-            // A short read deadline lets idle or partially fragmented clients receive live events.
-            // The framer retains partial reads in the same buffers across timeouts.
-            socket.read_deadline = monotonic_ms() + u64::from(POLL_MS);
-            socket.write_deadline = monotonic_ms() + WRITE_TIMEOUT_MS;
-            match framer.read(socket, &mut message) {
-                Ok(ReadResult::Text(text)) => {
+            // At most one socket read per turn lets live deliveries interleave with partial frames.
+            if unread.is_empty() {
+                let len = match socket.read(&mut input, nonblocking) {
+                    Ok(0) => return Ok(()),
+                    Ok(len) => len,
+                    Err(SocketError::Timeout) => 0,
+                    Err(error) => return Err(error),
+                };
+                unread = &input[..len];
+            }
+            match frames.receive(&mut unread) {
+                Ok(Some(Message::Text(text))) => {
                     // JSON parsing, event hashing and signature verification do not hold the lock.
-                    let command = protocol::parse(text, !rate.admit());
+                    let command = protocol::parse(&text, !rate.admit());
                     let mut relay = RELAY.lock();
                     match command {
                         Ok(Command::Event(event))
@@ -124,16 +112,15 @@ impl Session {
                         Err(error) => relay.reject(self.0, error),
                     }
                 }
-                Ok(ReadResult::Binary(_)) => {
-                    return framer.close(
-                        socket,
-                        Close::InvalidMessageType,
-                        Some("Expected a Nostr text message"),
-                    );
+                Ok(Some(Message::Ping(payload))) => socket.write_all(&frame(10, &payload))?,
+                Ok(Some(Message::Pong(payload))) => {
+                    if payload == ping_number.to_be_bytes() {
+                        awaiting_pong = false;
+                    }
                 }
-                Ok(ReadResult::Pong(_)) | Err(FramerError::Io(ErrorKind::TimedOut)) => {}
-                Ok(ReadResult::Closed { .. } | ReadResult::Disconnected) => return Ok(()),
-                Err(error) => return Err(error),
+                Ok(Some(Message::Close(payload))) => return socket.write_all(&frame(8, &payload)),
+                Ok(None) => {}
+                Err(error) => return socket.write_all(&error.close_frame()),
             }
             // SAFETY: This is a worker on Unikraft's cooperative scheduler.
             unsafe { http_yield() };

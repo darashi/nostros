@@ -1,20 +1,7 @@
-use crate::{relay, session};
+use crate::{relay, session, websocket};
 use core::ffi::{c_char, c_int, c_void};
 use core::panic::PanicInfo;
 use core::ptr;
-
-use embedded_io::{ErrorKind, ErrorType, Read, Write};
-use embedded_io_websocket::{Error, FramerError, Request, WebSocketServer};
-use talc::{ClaimOnOom, Span, Talc, Talck};
-
-// Reserve the Rust heap separately from the kernel's page allocator and TCP buffers.
-static mut HEAP: [u8; 96 * 1024 * 1024] = [0; 96 * 1024 * 1024];
-#[global_allocator]
-static ALLOCATOR: Talck<spin::Mutex<()>, ClaimOnOom> = Talc::new(unsafe {
-    // SAFETY: Only the allocator accesses HEAP, and its mutex serializes all allocations.
-    ClaimOnOom::new(Span::from_array(&raw mut HEAP))
-})
-.lock();
 
 unsafe extern "C" {
     fn http_listen(port: u16, max_clients: u32) -> c_int;
@@ -45,6 +32,7 @@ const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r
 const BODY: &[u8] = b"Hello, world!\n";
 const BAD_REQUEST: &[u8] =
     b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const UPGRADE_REQUIRED: &[u8] = b"HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 const NOT_FOUND: &[u8] =
     b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 const METHOD_NOT_ALLOWED: &[u8] = b"HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -56,94 +44,63 @@ pub(crate) struct Socket<'a> {
     fd: c_int,
     // Bytes received after the HTTP header, before switching to WebSocket frames.
     buffered: &'a [u8],
-    pub(crate) read_deadline: u64,
-    pub(crate) write_deadline: u64,
-    pub(crate) nonblocking_read: bool,
 }
 
-impl ErrorType for Socket<'_> {
-    type Error = ErrorKind;
+#[derive(Debug)]
+pub(crate) enum SocketError {
+    Timeout,
+    Disconnected,
 }
 
-impl Read for Socket<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize, ErrorKind> {
-        if monotonic_ms() >= self.read_deadline {
-            return Err(ErrorKind::TimedOut);
-        }
-        if !self.buffered.is_empty() || buf.is_empty() {
-            return Ok(self.buffered.read(buf).unwrap());
+impl Socket<'_> {
+    pub(crate) fn read(&mut self, buf: &mut [u8], nonblocking: bool) -> Result<usize, SocketError> {
+        if !self.buffered.is_empty() {
+            let count = self.buffered.len().min(buf.len());
+            let (bytes, rest) = self.buffered.split_at(count);
+            buf[..count].copy_from_slice(bytes);
+            self.buffered = rest;
+            return Ok(count);
         }
         // SAFETY: lwIP writes at most buf.len() bytes during this call.
-        let count = unsafe {
-            http_recv(
-                self.fd,
-                buf.as_mut_ptr(),
-                buf.len(),
-                self.nonblocking_read.into(),
-            )
-        };
+        let count = unsafe { http_recv(self.fd, buf.as_mut_ptr(), buf.len(), nonblocking.into()) };
         if count == -2 {
-            return Err(ErrorKind::TimedOut);
+            return Err(SocketError::Timeout);
         }
-        usize::try_from(count).map_err(|_| ErrorKind::Other)
-    }
-}
-
-impl Write for Socket<'_> {
-    fn write(&mut self, buf: &[u8]) -> Result<usize, ErrorKind> {
-        if monotonic_ms() >= self.write_deadline {
-            return Err(ErrorKind::BrokenPipe);
-        }
-        // SAFETY: lwIP reads at most buf.len() bytes during this call.
-        let count = unsafe { lwip_send(self.fd, buf.as_ptr(), buf.len(), 0) };
-        if count == 0 && !buf.is_empty() {
-            return Err(ErrorKind::WriteZero);
-        }
-        usize::try_from(count).map_err(|_| ErrorKind::Other)
+        usize::try_from(count).map_err(|_| SocketError::Disconnected)
     }
 
-    fn flush(&mut self) -> Result<(), ErrorKind> {
+    pub(crate) fn write_all(&mut self, mut buf: &[u8]) -> Result<(), SocketError> {
+        let deadline = monotonic_ms() + 3000;
+        while !buf.is_empty() {
+            if monotonic_ms() >= deadline {
+                return Err(SocketError::Timeout);
+            }
+            // SAFETY: lwIP reads at most buf.len() bytes during this call.
+            let count = unsafe { lwip_send(self.fd, buf.as_ptr(), buf.len(), 0) };
+            if count <= 0 {
+                return Err(SocketError::Disconnected);
+            }
+            buf = &buf[count as usize..];
+        }
         Ok(())
     }
 }
 
-fn websocket_requested(head: &[u8]) -> bool {
-    head.split(|&b| b == b'\n').skip(1).any(|line| {
-        let mut parts = line.splitn(2, |&b| b == b':');
-        let name = parts.next().unwrap_or_default();
-        let value = parts.next().unwrap_or_default();
-        name.eq_ignore_ascii_case(b"Sec-WebSocket-Key")
-            || name.eq_ignore_ascii_case(b"Sec-WebSocket-Version")
-            || (name.eq_ignore_ascii_case(b"Upgrade")
-                && value
-                    .split(|&b| b == b',')
-                    .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"websocket")))
-    })
-}
-
-fn serve_websocket(socket: &mut Socket<'_>, head: &[u8]) -> Result<(), FramerError<ErrorKind>> {
-    let Ok((request, _)) = Request::read(head) else {
-        return socket.write_all(BAD_REQUEST).map_err(FramerError::Io);
-    };
-    let mut websocket = WebSocketServer::new_server();
-    let mut output = [0; 512];
-    let len = match websocket.server_accept(&request, None, &mut output) {
-        Ok(len) => len,
-        Err(Error::NotAnUpgrade(len)) => {
-            return socket.write_all(&output[..len]).map_err(FramerError::Io);
-        }
-        Err(error) => return Err(FramerError::WebSocket(error)),
+fn serve_websocket(socket: &mut Socket<'_>, head: &[u8]) -> Result<(), SocketError> {
+    let response = match websocket::handshake(head) {
+        Ok(response) => response,
+        Err(websocket::HandshakeError::BadRequest) => return socket.write_all(BAD_REQUEST),
+        Err(websocket::HandshakeError::Version) => return socket.write_all(UPGRADE_REQUIRED),
     };
     let Some(session) = session::Session::open() else {
-        return socket.write_all(UNAVAILABLE).map_err(FramerError::Io);
+        return socket.write_all(UNAVAILABLE);
     };
     // SAFETY: This worker owns the socket throughout the session.
     if unsafe { http_set_read_timeout(socket.fd, session::POLL_MS) } < 0 {
-        return Err(FramerError::Io(ErrorKind::Other));
+        return Err(SocketError::Disconnected);
     }
-    socket.write_all(&output[..len]).map_err(FramerError::Io)?;
-
-    session.run(socket, &mut websocket)
+    socket.write_all(response.as_bytes())?;
+    session.run(socket)
 }
 
 #[unsafe(no_mangle)]
@@ -152,17 +109,15 @@ extern "C" fn http_serve(fd: c_int) {
     if unsafe { http_set_read_timeout(fd, 3000) } < 0 {
         return;
     }
-    let mut socket = Socket {
-        fd,
-        buffered: &[],
-        nonblocking_read: false,
-        read_deadline: monotonic_ms() + 3000,
-        write_deadline: u64::MAX,
-    };
+    let mut socket = Socket { fd, buffered: &[] };
     let mut request = [0; 4096];
     let mut used: usize = 0;
+    let deadline = monotonic_ms() + 3000;
     let head_len = loop {
-        let Ok(count) = socket.read(&mut request[used..]) else {
+        if monotonic_ms() >= deadline {
+            return;
+        }
+        let Ok(count) = socket.read(&mut request[used..], false) else {
             return;
         };
         if count == 0 {
@@ -192,7 +147,7 @@ extern "C" fn http_serve(fd: c_int) {
     let path = target.split(|&b| b == b'?').next().unwrap_or_default();
     let (headers, body): (&[u8], &[u8]) = match (method, path) {
         _ if method.is_empty() || !path.starts_with(b"/") => (BAD_REQUEST, b""),
-        (b"GET", b"/") if websocket_requested(head) => {
+        (b"GET", b"/") if websocket::requested(head) => {
             socket.buffered = &request[head_len..used];
             let _ = serve_websocket(&mut socket, head);
             return;

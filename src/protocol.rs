@@ -1,13 +1,8 @@
-use alloc::{string::String, vec::Vec};
-use core::{fmt, marker::PhantomData, mem::size_of};
+use alloc::{format, string::String, vec::Vec};
+use core::{fmt::Write, mem::size_of};
 
-use k256::schnorr::{Signature, VerifyingKey};
-use serde::{
-    Deserialize, Deserializer, Serialize,
-    de::{self, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor},
-};
-use serde_json::value::RawValue;
-use sha2::{Digest, Sha256};
+use crate::crypto::{sha256, unhex, verify};
+use crate::json::{self, Parser, quote};
 
 const MAX_FILTERS: usize = 8;
 const MAX_FILTER_VALUES: usize = 256;
@@ -28,47 +23,86 @@ pub enum Rejection {
     Notice(&'static str),
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug)]
 pub struct Event {
     pub id: String,
     pub pubkey: String,
     pub created_at: i64,
     pub kind: u16,
-    #[serde(deserialize_with = "deserialize_tags")]
     pub tags: Vec<Vec<String>>,
     pub content: String,
     pub sig: String,
 }
 
 impl Event {
-    fn verify(&self) -> Result<(), &'static str> {
-        let id = decode_hex::<32>(&self.id).ok_or("invalid: malformed event id")?;
-        let author = decode_hex::<32>(&self.pubkey).ok_or("invalid: malformed pubkey")?;
-        let signature = decode_hex::<64>(&self.sig).ok_or("invalid: malformed signature")?;
-        if self.kind == 0
-            && (!self.content.trim_start().starts_with('{')
-                || serde_json::from_str::<IgnoredAny>(&self.content).is_err())
-        {
-            return Err("invalid: metadata must be a JSON object");
+    fn read(raw: &str) -> json::Result<Self> {
+        let mut id = None;
+        let mut pubkey = None;
+        let mut created_at = None;
+        let mut kind = None;
+        let mut tags = None;
+        let mut content = None;
+        let mut sig = None;
+        Parser::new(raw).object(|key, p| match key.as_str() {
+            "id" => set_once(&mut id, p.string()?),
+            "pubkey" => set_once(&mut pubkey, p.string()?),
+            "created_at" => set_once(&mut created_at, p.integer()?),
+            "kind" => set_once(&mut kind, p.integer()?),
+            "tags" => set_once(&mut tags, read_tags(p)?),
+            "content" => set_once(&mut content, p.string()?),
+            "sig" => set_once(&mut sig, p.string()?),
+            _ => p.raw().map(|_| ()),
+        })?;
+        Ok(Self {
+            id: id.ok_or("missing id")?,
+            pubkey: pubkey.ok_or("missing pubkey")?,
+            created_at: created_at.ok_or("missing created_at")?,
+            kind: kind.ok_or("missing kind")?,
+            tags: tags.ok_or("missing tags")?,
+            content: content.ok_or("missing content")?,
+            sig: sig.ok_or("missing sig")?,
+        })
+    }
+
+    fn verify(&self) -> json::Result<()> {
+        let id = unhex::<32>(&self.id).ok_or("invalid: malformed event id")?;
+        let author = unhex::<32>(&self.pubkey).ok_or("invalid: malformed pubkey")?;
+        let signature = unhex::<64>(&self.sig).ok_or("invalid: malformed signature")?;
+        if self.kind == 0 {
+            let mut metadata = Parser::new(&self.content);
+            if metadata.peek() != Some(b'{') || metadata.raw().and_then(|_| metadata.end()).is_err()
+            {
+                return Err("invalid: metadata must be a JSON object");
+            }
         }
-        let fields = (
-            0u8,
-            &self.pubkey,
-            self.created_at,
-            self.kind,
-            &self.tags,
-            &self.content,
-        );
-        let canonical = serde_json::to_vec(&fields).expect("event fields serialize to JSON");
-        if Sha256::digest(canonical)[..] != id {
+        let mut canonical = format!("[0,\"{}\",{},{},", self.pubkey, self.created_at, self.kind);
+        write_tags(&mut canonical, &self.tags);
+        canonical.push(',');
+        quote(&mut canonical, &self.content);
+        canonical.push(']');
+        if sha256(canonical.as_bytes()) != id {
             return Err("invalid: event id does not match its contents");
         }
-        let key = VerifyingKey::from_bytes(&author).map_err(|_| "invalid: invalid public key")?;
-        let sig =
-            Signature::try_from(signature.as_slice()).map_err(|_| "invalid: invalid signature")?;
-        // BIP-340 signs the 32-byte event id directly.
-        key.verify_raw(&id, &sig)
-            .map_err(|_| "invalid: signature verification failed")
+        verify(&author, &id, &signature)
+    }
+
+    pub(crate) fn write_json(&self, out: &mut String) {
+        out.push_str("{\"id\":");
+        quote(out, &self.id);
+        out.push_str(",\"pubkey\":");
+        quote(out, &self.pubkey);
+        write!(
+            out,
+            ",\"created_at\":{},\"kind\":{},\"tags\":",
+            self.created_at, self.kind
+        )
+        .unwrap();
+        write_tags(out, &self.tags);
+        out.push_str(",\"content\":");
+        quote(out, &self.content);
+        out.push_str(",\"sig\":");
+        quote(out, &self.sig);
+        out.push('}');
     }
 
     pub fn d_tag(&self) -> &str {
@@ -94,70 +128,47 @@ fn strings_bytes(values: &Vec<String>) -> usize {
     values.capacity() * size_of::<String>() + values.iter().map(String::capacity).sum::<usize>()
 }
 
-fn lower_hex(s: &str, bytes: usize) -> bool {
-    s.len() == bytes * 2
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+fn write_tags(out: &mut String, tags: &[Vec<String>]) {
+    out.push('[');
+    for (i, tag) in tags.iter().enumerate() {
+        if i != 0 {
+            out.push(',');
+        }
+        out.push('[');
+        for (j, element) in tag.iter().enumerate() {
+            if j != 0 {
+                out.push(',');
+            }
+            quote(out, element);
+        }
+        out.push(']');
+    }
+    out.push(']');
 }
 
-fn decode_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
-    if !lower_hex(s, N) {
-        return None;
-    }
-    let mut bytes = [0; N];
-    hex::decode_to_slice(s, &mut bytes).ok()?;
-    Some(bytes)
-}
-
-// Use SeqAccess rather than allocating an entire untrusted array before checking its length.
-struct BoundedList<T, const N: usize>(Vec<T>);
-
-impl<'de, T: Deserialize<'de>, const N: usize> Deserialize<'de> for BoundedList<T, N> {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct ListVisitor<T, const N: usize>(PhantomData<T>);
-        impl<'de, T: Deserialize<'de>, const N: usize> Visitor<'de> for ListVisitor<T, N> {
-            type Value = BoundedList<T, N>;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, "an array of at most {N} elements")
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut items = Vec::new();
-                while let Some(item) = seq.next_element()? {
-                    if items.len() == N {
-                        return Err(A::Error::custom("array exceeds the relay limit"));
-                    }
-                    items.push(item);
-                }
-                Ok(BoundedList(items))
-            }
+fn read_tags(p: &mut Parser<'_>) -> json::Result<Vec<Vec<String>>> {
+    let mut tags = Vec::new();
+    let mut remaining = MAX_TAG_ELEMENTS;
+    p.array(|p| {
+        if tags.len() == MAX_TAGS {
+            return Err("too many tags");
         }
-        d.deserialize_seq(ListVisitor::<T, N>(PhantomData))
-    }
-}
-
-fn deserialize_tags<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Vec<String>>, D::Error> {
-    struct Tags;
-    impl<'de> Visitor<'de> for Tags {
-        type Value = Vec<Vec<String>>;
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("an array of non-empty string arrays")
-        }
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-            let mut tags = Vec::new();
-            let mut elements = 0;
-            while let Some(BoundedList(tag)) =
-                seq.next_element::<BoundedList<String, MAX_TAG_ELEMENTS>>()?
-            {
-                elements += tag.len();
-                if tag.is_empty() || tags.len() == MAX_TAGS || elements > MAX_TAG_ELEMENTS {
-                    return Err(A::Error::custom("empty tag or too many tag elements"));
-                }
-                tags.push(tag);
+        let mut tag = Vec::new();
+        p.array(|p| {
+            if remaining == 0 {
+                return Err("too many tag elements");
             }
-            Ok(tags)
+            remaining -= 1;
+            tag.push(p.string()?);
+            Ok(())
+        })?;
+        if tag.is_empty() {
+            return Err("empty tag");
         }
-    }
-    d.deserialize_seq(Tags)
+        tags.push(tag);
+        Ok(())
+    })?;
+    Ok(tags)
 }
 
 #[derive(Debug, Default)]
@@ -212,132 +223,131 @@ impl Filter {
     }
 }
 
-fn set_once<T, E: de::Error>(field: &mut Option<T>, value: T) -> Result<(), E> {
+fn set_once<T>(field: &mut Option<T>, value: T) -> json::Result<()> {
     if field.replace(value).is_some() {
-        return Err(E::custom("duplicate filter field"));
+        return Err("duplicate field");
     }
     Ok(())
 }
 
-fn read_values<'de, T: Deserialize<'de> + Ord, M: MapAccess<'de>>(
-    map: &mut M,
+fn read_values<'a, T: Ord>(
+    p: &mut Parser<'a>,
     remaining: &mut usize,
-) -> Result<Vec<T>, M::Error> {
-    let BoundedList(mut values) = map.next_value::<BoundedList<T, MAX_FILTER_VALUES>>()?;
-    *remaining = remaining
-        .checked_sub(values.len())
-        .ok_or_else(|| M::Error::custom("too many filter values"))?;
+    mut element: impl FnMut(&mut Parser<'a>) -> json::Result<T>,
+) -> json::Result<Vec<T>> {
+    let mut values = Vec::new();
+    p.array(|p| {
+        *remaining = remaining.checked_sub(1).ok_or("too many filter values")?;
+        values.push(element(p)?);
+        Ok(())
+    })?;
     values.sort_unstable();
     values.dedup();
     Ok(values)
 }
 
-impl<'de> Deserialize<'de> for Filter {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> Visitor<'de> for Fields {
-            type Value = Filter;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a NIP-01 filter object")
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Filter, M::Error> {
-                let mut filter = Filter::default();
-                let mut remaining = MAX_FILTER_VALUES;
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "since" => set_once(&mut filter.since, map.next_value()?)?,
-                        "until" => set_once(&mut filter.until, map.next_value()?)?,
-                        "limit" => set_once(&mut filter.limit, map.next_value()?)?,
-                        "kinds" => {
-                            set_once(&mut filter.kinds, read_values(&mut map, &mut remaining)?)?
-                        }
-                        "ids" | "authors" | "#e" | "#p" => {
-                            let values: Vec<String> = read_values(&mut map, &mut remaining)?;
-                            if !values.iter().all(|s| lower_hex(s, 32)) {
-                                return Err(M::Error::custom(
-                                    "expected complete lowercase hex values",
-                                ));
-                            }
-                            match key.as_str() {
-                                "ids" => set_once(&mut filter.ids, values)?,
-                                "authors" => set_once(&mut filter.authors, values)?,
-                                _ => filter.tags.push((key.as_bytes()[1], values)),
-                            }
-                        }
-                        _ => match key.as_bytes() {
-                            [b'#', letter] if letter.is_ascii_alphabetic() => {
-                                filter
-                                    .tags
-                                    .push((*letter, read_values(&mut map, &mut remaining)?));
-                            }
-                            _ => return Err(M::Error::custom("unrecognized filter field")),
-                        },
-                    }
-                    if filter.tags.len() > 52 {
-                        return Err(M::Error::custom("too many tag conditions"));
-                    }
+impl Filter {
+    fn read(raw: &str) -> json::Result<Self> {
+        let mut filter = Self::default();
+        let mut remaining = MAX_FILTER_VALUES;
+        Parser::new(raw).object(|key, p| match key.as_str() {
+            "since" => set_once(&mut filter.since, p.integer()?),
+            "until" => set_once(&mut filter.until, p.integer()?),
+            "limit" => set_once(&mut filter.limit, p.integer()?),
+            "kinds" => set_once(
+                &mut filter.kinds,
+                read_values(p, &mut remaining, Parser::integer)?,
+            ),
+            "ids" | "authors" => {
+                let values = read_values(p, &mut remaining, read_filter_hex)?;
+                if key == "ids" {
+                    set_once(&mut filter.ids, values)
+                } else {
+                    set_once(&mut filter.authors, values)
                 }
-                filter.tags.sort_unstable_by_key(|(key, _)| *key);
-                if filter.tags.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-                    return Err(M::Error::custom("duplicate tag filter"));
-                }
-                Ok(filter)
             }
-        }
-        d.deserialize_map(Fields)
+            _ => {
+                let [b'#', letter] = *key.as_bytes() else {
+                    return Err("unrecognized filter field");
+                };
+                if !letter.is_ascii_alphabetic() || filter.tags.iter().any(|(k, _)| *k == letter) {
+                    return Err("invalid or duplicate tag filter");
+                }
+                let values = if matches!(letter, b'e' | b'p') {
+                    read_values(p, &mut remaining, read_filter_hex)?
+                } else {
+                    read_values(p, &mut remaining, Parser::string)?
+                };
+                filter.tags.push((letter, values));
+                Ok(())
+            }
+        })?;
+        filter.tags.sort_unstable_by_key(|(key, _)| *key);
+        Ok(filter)
     }
 }
 
-// Borrow raw arguments so routing errors can still identify the publication or subscription.
-// Retain at most one extra argument to distinguish an oversized request from a full one.
+fn read_filter_hex(p: &mut Parser<'_>) -> json::Result<String> {
+    let text = p.string()?;
+    if unhex::<32>(&text).is_none() {
+        return Err("expected complete lowercase hex");
+    }
+    Ok(text)
+}
+
+// Borrow arguments so malformed and throttled requests can still be correlated.
+// One extra filter distinguishes an oversized request without storing its tail.
 struct Envelope<'a> {
     command: String,
-    argument: Option<&'a RawValue>,
-    rest: Vec<&'a RawValue>,
+    argument: Option<&'a str>,
+    rest: Vec<&'a str>,
 }
 
-impl<'de> Deserialize<'de> for Envelope<'de> {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Message;
-        impl<'de> Visitor<'de> for Message {
-            type Value = Envelope<'de>;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a Nostr client message")
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let command = seq
-                    .next_element()?
-                    .ok_or_else(|| A::Error::custom("empty command"))?;
-                let argument = seq.next_element()?;
-                let mut rest = Vec::new();
-                while let Some(value) = seq.next_element()? {
-                    if rest.len() <= MAX_FILTERS {
-                        rest.push(value);
-                    }
+impl<'a> Envelope<'a> {
+    fn read(input: &'a str) -> json::Result<Self> {
+        let mut p = Parser::new(input);
+        let mut command = None;
+        let mut argument = None;
+        let mut rest = Vec::new();
+        p.array(|p| {
+            if command.is_none() {
+                command = Some(p.string()?);
+            } else {
+                let raw = p.raw()?;
+                if argument.is_none() {
+                    argument = Some(raw);
+                } else if rest.len() <= MAX_FILTERS {
+                    rest.push(raw);
                 }
-                Ok(Envelope {
-                    command,
-                    argument,
-                    rest,
-                })
             }
-        }
-        d.deserialize_seq(Message)
+            Ok(())
+        })?;
+        p.end()?;
+        Ok(Self {
+            command: command.ok_or("empty command")?,
+            argument,
+            rest,
+        })
     }
 }
 
-fn rejected_event(raw: Option<&RawValue>, reason: &'static str) -> Rejection {
-    #[derive(Deserialize)]
-    struct Identity {
-        id: String,
-    }
-    let id = raw
-        .filter(|r| r.get().starts_with('{'))
-        .and_then(|r| serde_json::from_str::<Identity>(r.get()).ok())
-        .map(|v| v.id)
-        .filter(|s| s.len() <= 64)
-        .unwrap_or_default();
-    Rejection::Event(id, reason)
+fn rejected_event(raw: Option<&str>, reason: &'static str) -> Rejection {
+    let mut id = None;
+    let valid = raw.is_some_and(|raw| {
+        Parser::new(raw)
+            .object(|key, p| {
+                if key == "id" {
+                    set_once(&mut id, p.string()?)
+                } else {
+                    p.raw().map(|_| ())
+                }
+            })
+            .is_ok()
+    });
+    Rejection::Event(
+        id.filter(|s| valid && s.len() <= 64).unwrap_or_default(),
+        reason,
+    )
 }
 
 pub fn parse(input: &str, rate_limited: bool) -> Result<Command, Rejection> {
@@ -345,7 +355,7 @@ pub fn parse(input: &str, rate_limited: bool) -> Result<Command, Rejection> {
         command,
         argument,
         rest,
-    } = serde_json::from_str(input)
+    } = Envelope::read(input)
         .map_err(|_| Rejection::Notice("invalid: expected a JSON command array"))?;
     match command.as_str() {
         "EVENT" => {
@@ -353,11 +363,10 @@ pub fn parse(input: &str, rate_limited: bool) -> Result<Command, Rejection> {
             if rate_limited {
                 return Err(rejected_event(argument, RATE_LIMITED));
             }
-            let Some(raw) = argument.filter(|r| rest.is_empty() && r.get().starts_with('{')) else {
+            let Some(raw) = argument.filter(|r| rest.is_empty() && r.starts_with('{')) else {
                 return Err(rejected_event(argument, invalid));
             };
-            let event: Event =
-                serde_json::from_str(raw.get()).map_err(|_| rejected_event(Some(raw), invalid))?;
+            let event: Event = Event::read(raw).map_err(|_| rejected_event(Some(raw), invalid))?;
             if let Err(reason) = event.verify() {
                 let id = if event.id.len() <= 64 {
                     event.id
@@ -370,7 +379,7 @@ pub fn parse(input: &str, rate_limited: bool) -> Result<Command, Rejection> {
         }
         "REQ" | "CLOSE" => {
             let id = argument
-                .and_then(|r| serde_json::from_str::<String>(r.get()).ok())
+                .and_then(|r| Parser::new(r).string().ok())
                 .filter(|s| !s.is_empty() && s.chars().count() <= 64);
             let Some(id) = id else {
                 let reason = "invalid: subscription id must contain 1 to 64 characters";
@@ -398,7 +407,7 @@ pub fn parse(input: &str, rate_limited: bool) -> Result<Command, Rejection> {
             }
             let filters = rest
                 .into_iter()
-                .map(|r| serde_json::from_str(r.get()))
+                .map(Filter::read)
                 .collect::<Result<_, _>>()
                 .map_err(|_| {
                     Rejection::Req(id.clone(), "invalid: unsupported or malformed filter")
@@ -412,35 +421,23 @@ pub fn parse(input: &str, rate_limited: bool) -> Result<Command, Rejection> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use k256::schnorr::SigningKey;
-    use serde_json::json;
-
-    fn hex(bytes: &[u8]) -> String {
-        let mut output = vec![0; bytes.len() * 2];
-        hex::encode_to_slice(bytes, &mut output).unwrap();
-        String::from_utf8(output).unwrap()
-    }
 
     #[test]
     fn only_accept_signed_event_objects_and_strip_unsigned_extensions() {
-        let key = SigningKey::from_bytes(&[1; 32]).unwrap();
-        let author = hex(&key.verifying_key().to_bytes());
-        let hash = Sha256::digest(json!([0, author, -1, 0, [], "{}"]).to_string());
-        let id = hex(&hash);
-        let sig = hex(&key.sign_raw(&hash, &[0; 32]).unwrap().to_bytes());
-        let metadata = json!({"id":id, "pubkey":author, "created_at":-1, "kind":0, "tags":[],
-                              "content":"{}", "sig":sig,"unsigned":"outside the signed payload"});
-        let input = json!(["EVENT", metadata]).to_string();
+        // Independently signed using libsecp256k1.
+        let id = "611a841c54ba1424eb7038906bccce93022098d0dcc277d450affa483eb11c0b";
+        let author = "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f";
+        let sig = "cfe95c3f1b2c83f9a0eb17543a241a4d46fa5200f9df669b793d572f56057c96e9c0db20326694f1801dd756a20561723ee20a1bf0a30a140389353f3208fcfd";
+        let input = format!(
+            r#"["EVENT",{{"id":"{id}","pubkey":"{author}","created_at":-1,"kind":0,"tags":[],"content":"{{}}","sig":"{sig}","unsigned":"outside the signed payload"}}]"#
+        );
         let Ok(Command::Event(mut checked)) = parse(&input, false) else {
             panic!("Expected a valid signed kind 0 event");
         };
         assert_eq!(checked.id, id);
-        assert!(
-            serde_json::to_value(&checked)
-                .unwrap()
-                .get("unsigned")
-                .is_none()
-        );
+        let mut output = String::new();
+        checked.write_json(&mut output);
+        assert!(!output.contains("unsigned"));
         for malformed in [r#"{"extra":[01]}"#, r#"{"name":"\q"}"#, "{} 0", "[]"] {
             checked.content = malformed.into();
             assert_eq!(
@@ -449,7 +446,7 @@ mod tests {
             );
         }
 
-        let positional = json!(["EVENT", [id, author, -1, 0, [], "{}", sig]]).to_string();
+        let positional = format!(r#"["EVENT",["{id}","{author}",-1,0,[],"{{}}","{sig}"]]"#);
         assert!(matches!(
             parse(&positional, false),
             Err(Rejection::Event(_, _))
@@ -465,13 +462,37 @@ mod tests {
             r#"{"since":1,"since":2}"#,
             r##"{"#t":[],"#t":[]}"##,
             r#"{"kinds":null}"#,
+            r#"{"since":-0}"#,
+            r#"{"until":1e0}"#,
+            r#"{"since":9223372036854775808}"#,
+            r#"{"kinds":[65536]}"#,
             r#"{"unknown":[]}"#,
         ] {
             let message = format!(r#"["REQ","test",{filter}]"#);
             assert!(matches!(parse(&message, false), Err(Rejection::Req(id,_)) if id == "test"));
         }
-        let message = json!(["REQ","s",{"kinds":vec![1; MAX_FILTER_VALUES + 1]}]).to_string();
+        let message = format!(
+            r#"["REQ","s",{{"kinds":[{}1]}}]"#,
+            "1,".repeat(MAX_FILTER_VALUES)
+        );
         assert!(matches!(parse(&message, false), Err(Rejection::Req(_, _))));
+    }
+
+    #[test]
+    fn tag_and_filter_limits_apply_before_retaining_elements() {
+        let tag_list = |n| format!("[{}]", vec![r#"["v"]"#; n].join(","));
+        let tag_items = |n| format!("[[{}]]", vec![r#""v""#; n].join(","));
+        assert!(read_tags(&mut Parser::new(&tag_list(MAX_TAGS))).is_ok());
+        assert!(read_tags(&mut Parser::new(&tag_list(MAX_TAGS + 1))).is_err());
+        assert!(read_tags(&mut Parser::new(&tag_items(MAX_TAG_ELEMENTS))).is_ok());
+        assert!(read_tags(&mut Parser::new(&tag_items(MAX_TAG_ELEMENTS + 1))).is_err());
+        assert!(read_tags(&mut Parser::new("[[]]")).is_err());
+
+        let kinds = vec!["1"; MAX_FILTER_VALUES].join(",");
+        let filter = format!(r#"{{"kinds":[{kinds}]}}"#);
+        assert_eq!(Filter::read(&filter).unwrap().kinds, Some(vec![1]));
+        let filter = format!(r##"{{"kinds":[{kinds}],"#t":["v"]}}"##);
+        assert!(Filter::read(&filter).is_err());
     }
 
     #[test]
@@ -482,9 +503,9 @@ mod tests {
             matches!(parse(r#"["REQ","s",{}]"#, true), Err(Rejection::Req(id, RATE_LIMITED)) if id == "s")
         );
         let id = "雪".repeat(64);
-        let close = json!(["CLOSE", id]).to_string();
+        let close = format!(r#"["CLOSE","{id}"]"#);
         assert!(matches!(parse(&close, true), Ok(Command::Close(actual)) if actual == id));
-        let long = json!(["REQ", "雪".repeat(65), {}]).to_string();
+        let long = format!(r#"["REQ","{id}雪",{{}}]"#);
         assert!(matches!(parse(&long, false), Err(Rejection::Req(_, _))));
     }
 }

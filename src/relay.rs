@@ -7,6 +7,7 @@ use core::cmp::Ordering;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
+use crate::json::quote;
 use crate::protocol::{Command, Event, Filter, Rejection};
 
 pub const MAX_SESSIONS: usize = 32;
@@ -266,16 +267,32 @@ enum Message {
 
 impl Reply {
     pub fn to_json(&self) -> String {
+        let (name, first): (&str, &str) = match &self.0 {
+            Message::Event(sub, _) => ("EVENT", sub),
+            Message::Eose(sub) => ("EOSE", sub),
+            Message::Ok(id, ..) => ("OK", id),
+            Message::Closed(sub, _) => ("CLOSED", sub),
+            Message::Notice(reason) => ("NOTICE", reason),
+        };
+        let mut out = alloc::format!("[\"{name}\",");
+        quote(&mut out, first);
         match &self.0 {
-            Message::Event(sub, row) => serde_json::to_string(&("EVENT", sub.as_ref(), &row.event)),
-            Message::Eose(sub) => serde_json::to_string(&("EOSE", sub.as_ref())),
-            Message::Ok(id, accepted, reason) => {
-                serde_json::to_string(&("OK", id, accepted, reason))
+            Message::Event(_, row) => {
+                out.push(',');
+                row.event.write_json(&mut out);
             }
-            Message::Closed(sub, reason) => serde_json::to_string(&("CLOSED", sub, reason)),
-            Message::Notice(reason) => serde_json::to_string(&("NOTICE", reason)),
+            Message::Ok(_, accepted, reason) => {
+                out.push_str(if *accepted { ",true," } else { ",false," });
+                quote(&mut out, reason);
+            }
+            Message::Closed(_, reason) => {
+                out.push(',');
+                quote(&mut out, reason);
+            }
+            Message::Eose(_) | Message::Notice(_) => (),
         }
-        .expect("relay messages contain only JSON-compatible fields")
+        out.push(']');
+        out
     }
 
     fn bytes(&self) -> usize {
