@@ -5,6 +5,7 @@ extern crate alloc;
 mod connection;
 mod crypto;
 mod heap;
+mod ipv6;
 mod json;
 mod net;
 mod protocol;

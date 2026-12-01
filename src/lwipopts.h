@@ -7,6 +7,7 @@
 #define LWIP_NETCONN               0
 #define LWIP_SOCKET                0
 #define LWIP_STATS                 0
+#define LWIP_HOOK_FILENAME         "nostros_hooks.h"
 #define LWIP_HOOK_TCP_ISN(local, lport, remote, rport) nostros_random()
 
 #define LWIP_DHCP                  1

@@ -10,6 +10,7 @@
 #include <uk/plat/time.h>
 
 #include "device.h"
+#include "nostros_hooks.h"
 #include "lwip/dhcp.h"
 #include "lwip/etharp.h"
 #include "lwip/ethip6.h"
@@ -25,6 +26,10 @@ extern void relay_address(uint8_t family, const uint8_t *addr, uint8_t prefix, i
 static struct netif iface;
 static netif_ext_callback_t address_callback;
 static void *current_relay;
+static ip6_addr_t configured_addr;
+static ip6_addr_t configured_gateway;
+/* Zero selects SLAAC. */
+static uint8_t configured_prefix;
 
 struct peer {
 	struct tcp_pcb *pcb;
@@ -41,6 +46,32 @@ u32_t sys_now(void)
 	return (u32_t)(ukplat_monotonic_clock() / 1000000);
 }
 
+static int on_static_prefix(const ip6_addr_t *dest)
+{
+	const uint8_t *a = (const uint8_t *)configured_addr.addr;
+	const uint8_t *b = (const uint8_t *)dest->addr;
+	unsigned bytes = configured_prefix / 8, bits = configured_prefix % 8;
+
+	return memcmp(a, b, bytes) == 0 &&
+	       (!bits || (a[bytes] >> (8 - bits)) == (b[bytes] >> (8 - bits)));
+}
+
+static err_t static_output(struct netif *iface, struct pbuf *p, const ip6_addr_t *dest)
+{
+	/* ethip6_output resolves only the Ethernet next hop. The IPv6 header
+	 * already contains the final destination and stays untouched. */
+	if (!ip6_addr_islinklocal(dest) && !ip6_addr_ismulticast(dest) && !on_static_prefix(dest))
+		dest = &configured_gateway;
+	return ethip6_output(iface, p, dest);
+}
+
+const ip6_addr_t *nostros_onlink_hop(struct netif *netif, const ip6_addr_t *dest)
+{
+	/* static_output has selected an on-link neighbor, possibly outside the
+	 * /64 that lwIP normally infers from a static IPv6 address. */
+	return netif == &iface && configured_prefix ? dest : NULL;
+}
+
 static err_t interface_init(struct netif *netif)
 {
 	netif->name[0] = 'e';
@@ -51,9 +82,9 @@ static err_t interface_init(struct netif *netif)
 	netif->state = NULL;
 	netif->flags = NETIF_FLAG_BROADCAST | NETIF_FLAG_ETHARP | NETIF_FLAG_ETHERNET | NETIF_FLAG_MLD6;
 	netif->output = etharp_output;
-	netif->output_ip6 = ethip6_output;
+	netif->output_ip6 = configured_prefix ? static_output : ethip6_output;
 	netif->linkoutput = device_output;
-	netif_set_ip6_autoconfig_enabled(netif, 1);
+	netif_set_ip6_autoconfig_enabled(netif, !configured_prefix);
 	return ERR_OK;
 }
 
@@ -76,7 +107,8 @@ static void address_changed(struct netif *netif, netif_nsc_reason_t reason,
 		int valid = ip6_addr_isvalid(netif_ip6_addr_state(netif, idx));
 		if (old != valid) {
 			const ip6_addr_t *ip = netif_ip6_addr(netif, idx);
-			relay_address(6, (const uint8_t *)ip->addr, 64, !!valid);
+			relay_address(6, (const uint8_t *)ip->addr,
+				      idx && configured_prefix ? configured_prefix : 64, !!valid);
 		}
 	}
 }
@@ -139,7 +171,7 @@ static err_t accepted(void *arg, struct tcp_pcb *pcb, err_t err)
 	return ERR_OK;
 }
 
-int net_start(void)
+int net_start(const uint8_t *address, uint8_t prefix, const uint8_t *gateway)
 {
 	struct tcp_pcb *pcb, *listener;
 	uint8_t mac[ETH_HWADDR_LEN];
@@ -148,13 +180,23 @@ int net_start(void)
 		return rc;
 
 	lwip_init();
+	configured_prefix = prefix;
 	if (!netif_add_noaddr(&iface, mac, interface_init, ethernet_input))
 		return -8;
 	netif_set_default(&iface);
 	netif_add_ext_callback(&address_callback, address_changed);
 	netif_create_ip6_linklocal_address(&iface, 1);
+	if (prefix) {
+		memcpy(configured_addr.addr, address, 16);
+		memcpy(configured_gateway.addr, gateway, 16);
+		ip6_addr_assign_zone(&configured_gateway, IP6_UNICAST, &iface);
+		if (netif_add_ip6_address(&iface, &configured_addr, NULL) != ERR_OK)
+			return -9;
+	}
 	netif_set_up(&iface);
 	netif_set_link_up(&iface);
+	if (prefix)
+		iface.rs_count = 0;
 
 	pcb = tcp_new_ip_type(IPADDR_TYPE_ANY);
 	if (!pcb)

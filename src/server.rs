@@ -1,15 +1,16 @@
 //! Unikraft entry point and the Rust side of the single-threaded lwIP raw TCP adapter.
 
-use core::ffi::{c_char, c_int, c_void};
+use core::ffi::{CStr, c_char, c_int, c_void};
 use core::fmt::Write;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::panic::PanicInfo;
 use core::{ptr, slice};
 
+use crate::ipv6;
 use crate::net::{Input, Net, Transport};
 
 unsafe extern "C" {
-    fn net_start() -> c_int;
+    fn net_start(address: *const u8, prefix: u8, gateway: *const u8) -> c_int;
     fn net_step(context: *mut c_void) -> u32;
     fn net_peek(peer: *mut c_void, data: *mut *const u8) -> isize;
     fn net_consume(peer: *mut c_void, n: usize);
@@ -141,14 +142,50 @@ unsafe extern "C" fn relay_address(family: u8, bytes: *const u8, prefix: u8, add
     };
 }
 
+/// Reads nostros.ipv6= from the kernel command line, which ukboot splits into argv.
+fn static_ipv6(argc: c_int, argv: *mut *mut c_char) -> Option<ipv6::Static> {
+    // SAFETY: ukboot passes argc NUL-terminated strings that live for the whole run.
+    let args = (0..argc as usize).map(|i| unsafe { CStr::from_ptr(*argv.add(i)) }.to_bytes());
+    let value = ipv6::find_param(args)?;
+    match ipv6::parse_static(value) {
+        Ok(config) => {
+            let (address, prefix, gateway) = (config.address, config.prefix, config.gateway);
+            let _ = writeln!(
+                Console,
+                "Using IPv6 address {address}/{prefix} via {gateway}\r"
+            );
+            Some(config)
+        }
+        Err(reason) => {
+            let _ = writeln!(
+                Console,
+                "Ignoring nostros.ipv6={}: {reason}\r",
+                value.escape_ascii()
+            );
+            None
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
-extern "C" fn main(_argc: c_int, _argv: *mut *mut c_char) -> c_int {
+extern "C" fn main(argc: c_int, argv: *mut *mut c_char) -> c_int {
     if !crate::heap::reserved() {
         log(b"Not enough memory for the relay heap\r\n");
         return 1;
     }
-    // SAFETY: main runs once, before anything else touches the device.
-    let status = unsafe { net_start() };
+    let config = static_ipv6(argc, argv);
+    let status = match config {
+        // SAFETY: net_start copies both 16-byte addresses before returning.
+        Some(c) => unsafe {
+            net_start(
+                c.address.octets().as_ptr(),
+                c.prefix,
+                c.gateway.octets().as_ptr(),
+            )
+        },
+        // SAFETY: null requests SLAAC.
+        None => unsafe { net_start(ptr::null(), 0, ptr::null()) },
+    };
     if status < 0 {
         let _ = writeln!(Console, "Failed to start the network ({status})\r");
         return 1;
