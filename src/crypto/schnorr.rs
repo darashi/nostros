@@ -274,7 +274,8 @@ mod tests {
 
     #[test]
     fn bip340_verification_vectors() {
-        // Verification inputs from bitcoin/bips, bip-0340/test-vectors.csv.
+        // Verification inputs from bitcoin/bips, bip-0340/test-vectors.csv, with the
+        // expected rejection reason in place of the TRUE/FALSE column.
         for (index, row) in include_str!("../../tests/data/bip340.tsv")
             .lines()
             .enumerate()
@@ -289,9 +290,13 @@ mod tests {
                 .iter()
                 .map(|pair| unhex::<1>(core::str::from_utf8(pair).unwrap()).unwrap()[0])
                 .collect();
+            let expected = match fields[3] {
+                "ok" => Ok(()),
+                reason => Err(reason),
+            };
             assert_eq!(
-                verify(&key, &msg, &sig).is_ok(),
-                fields[3] == "TRUE",
+                verify(&key, &msg, &sig).map_err(|e| e.strip_prefix("invalid: ").unwrap()),
+                expected,
                 "vector {index}"
             );
         }

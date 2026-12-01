@@ -1,6 +1,6 @@
 use crate::Guest;
-use crate::fixture::{array, event, quoted};
-use crate::wire::{Reply, assert_reason, connect, publish, receive, send, subscribe};
+use crate::fixture::{array, event, quoted, raw};
+use crate::wire::{Reply, assert_reason, connect, publish, receive, receive_text, send, subscribe};
 
 #[test]
 fn event_validation() {
@@ -24,7 +24,11 @@ fn event_validation() {
     assert!(subscribe(&mut ws, "history", &[&filter]).is_empty());
     send(&mut ws, r#"["CLOSE","history"]"#);
     publish(&mut ws, &signed, Some(true));
-    assert_eq!(subscribe(&mut ws, "history", &[&filter]), [signed]);
+    // Compare bytes so the check does not depend on the JSON code shared with the relay.
+    send(&mut ws, &format!(r#"["REQ","history",{filter}]"#));
+    let expected = format!(r#"["EVENT","history",{}]"#, raw("validation"));
+    assert_eq!(receive_text(&mut ws), expected);
+    assert_eq!(receive_text(&mut ws), r#"["EOSE","history"]"#);
 }
 
 #[test]
@@ -158,9 +162,9 @@ fn rust_nostr_client_round_trip() {
     let guest = Guest::boot();
     let mut writer = connect(&guest);
     send(&mut writer, publish);
-    assert_eq!(receive(&mut writer), Reply::parse(ok));
+    assert_eq!(receive_text(&mut writer), ok);
     let mut reader = connect(&guest);
     send(&mut reader, request);
-    assert_eq!(receive(&mut reader), Reply::parse(event));
-    assert_eq!(receive(&mut reader), Reply::parse(eose));
+    assert_eq!(receive_text(&mut reader), event);
+    assert_eq!(receive_text(&mut reader), eose);
 }

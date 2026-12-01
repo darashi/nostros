@@ -6,6 +6,7 @@ use core::ptr;
 unsafe extern "C" {
     fn http_listen(port: u16, max_clients: u32) -> c_int;
     fn http_set_read_timeout(fd: c_int, ms: u32) -> c_int;
+    fn http_set_write_timeout(fd: c_int, ms: u32) -> c_int;
     fn http_start_client(fd: c_int);
     fn lwip_accept(fd: c_int, address: *mut c_void, len: *mut u32) -> c_int;
     fn http_recv(fd: c_int, buf: *mut u8, len: usize, nonblocking: c_int) -> isize;
@@ -72,8 +73,14 @@ impl Socket<'_> {
     pub(crate) fn write_all(&mut self, mut buf: &[u8]) -> Result<(), SocketError> {
         let deadline = monotonic_ms() + 3000;
         while !buf.is_empty() {
-            if monotonic_ms() >= deadline {
+            let remaining = deadline.saturating_sub(monotonic_ms());
+            if remaining == 0 {
                 return Err(SocketError::Timeout);
+            }
+            // Bound each blocking send by the time left, so the whole write stays within 3 s.
+            // SAFETY: The worker owns this open socket.
+            if unsafe { http_set_write_timeout(self.fd, remaining as u32) } < 0 {
+                return Err(SocketError::Disconnected);
             }
             // SAFETY: lwIP reads at most buf.len() bytes during this call.
             let count = unsafe { lwip_send(self.fd, buf.as_ptr(), buf.len(), 0) };

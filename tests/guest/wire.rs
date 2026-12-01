@@ -161,6 +161,11 @@ impl Reply {
 }
 
 pub fn receive(ws: &mut Ws) -> Reply {
+    Reply::parse(&receive_text(ws))
+}
+
+/// Read one relay message without parsing it, for byte-exact comparisons.
+pub fn receive_text(ws: &mut Ws) -> String {
     let mut text = Vec::new();
     let mut started = false;
     loop {
@@ -181,7 +186,7 @@ pub fn receive(ws: &mut Ws) -> Reply {
         );
         text.extend(payload);
         if fin {
-            return Reply::parse(std::str::from_utf8(&text).unwrap());
+            return String::from_utf8(text).unwrap();
         }
     }
 }

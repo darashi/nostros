@@ -27,30 +27,51 @@ pub fn array(raw: &str) -> Vec<&str> {
     items
 }
 
-/// Compare signed fields independently of the order of object keys on the wire.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Event(BTreeMap<String, String>);
+/// Signed fields as JSON fragments, kept in wire order. Equality ignores key order.
+#[derive(Clone, Debug)]
+pub struct Event(Vec<(String, String)>);
+
+impl PartialEq for Event {
+    fn eq(&self, other: &Self) -> bool {
+        self.sorted() == other.sorted()
+    }
+}
+
+impl Eq for Event {}
 
 impl Event {
     pub fn parse(raw: &str) -> Self {
         let mut p = Parser::new(raw);
-        let mut fields = BTreeMap::new();
+        let mut fields = Vec::new();
         p.object(|key, p| {
-            assert!(fields.insert(key, p.raw()?.to_owned()).is_none());
+            fields.push((key, p.raw()?.to_owned()));
             Ok(())
         })
         .unwrap();
         p.end().unwrap();
-        Self(fields)
+        let event = Self(fields);
+        assert_eq!(
+            event.sorted().len(),
+            event.0.len(),
+            "duplicate key in {raw}"
+        );
+        event
+    }
+
+    fn sorted(&self) -> BTreeMap<&str, &str> {
+        self.0
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect()
     }
 
     // Field values are JSON fragments, suitable for embedding in filters.
     pub fn field(&self, key: &str) -> &str {
-        &self.0[key]
+        &self.0.iter().find(|(k, _)| k == key).unwrap().1
     }
 
     pub fn set(&mut self, key: &str, raw: String) {
-        *self.0.get_mut(key).unwrap() = raw;
+        self.0.iter_mut().find(|(k, _)| k == key).unwrap().1 = raw;
     }
 
     pub fn encode(&self) -> String {
@@ -68,11 +89,16 @@ impl Event {
 }
 
 // Generated and verified with rust-nostr 0.44.8 before dropping the test dependencies.
-pub fn event(name: &str) -> Event {
+// Each line holds an event in NIP-01 field order, exactly as the relay serializes it.
+pub fn raw(name: &str) -> &'static str {
     include_str!("data/events.tsv")
         .lines()
         .filter_map(|line| line.split_once('\t'))
         .find(|(key, _)| *key == name)
-        .map(|(_, raw)| Event::parse(raw))
+        .map(|(_, raw)| raw)
         .unwrap_or_else(|| panic!("missing signed event fixture: {name}"))
+}
+
+pub fn event(name: &str) -> Event {
+    Event::parse(raw(name))
 }

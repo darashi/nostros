@@ -29,13 +29,23 @@ int http_listen(uint16_t port, unsigned int max_clients)
 	return fd;
 }
 
-int http_set_read_timeout(int fd, unsigned int ms)
+static int set_timeout(int fd, int option, unsigned int ms)
 {
 	const struct timeval timeout = {
 		.tv_sec = ms / 1000, .tv_usec = (ms % 1000) * 1000,
 	};
 
-	return lwip_setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+	return lwip_setsockopt(fd, SOL_SOCKET, option, &timeout, sizeof(timeout));
+}
+
+int http_set_read_timeout(int fd, unsigned int ms)
+{
+	return set_timeout(fd, SO_RCVTIMEO, ms);
+}
+
+int http_set_write_timeout(int fd, unsigned int ms)
+{
+	return set_timeout(fd, SO_SNDTIMEO, ms);
 }
 
 ssize_t http_recv(int fd, void *buf, size_t len, int nonblocking)
@@ -57,10 +67,8 @@ void http_yield(void)
 static void serve_client(void *arg)
 {
 	int fd = (int)(intptr_t)arg;
-	const struct timeval timeout = { .tv_sec = 3 };
 
-	if (lwip_setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0)
-		http_serve(fd);
+	http_serve(fd);
 	lwip_close(fd);
 	uk_semaphore_up(&workers);
 	uk_sched_thread_exit();
