@@ -140,6 +140,10 @@ unsafe extern "C" fn relay_address(family: u8, bytes: *const u8, prefix: u8, add
 
 #[unsafe(no_mangle)]
 extern "C" fn main(_argc: c_int, _argv: *mut *mut c_char) -> c_int {
+    if !crate::heap::reserved() {
+        log(b"Not enough memory for the relay heap\r\n");
+        return 1;
+    }
     // SAFETY: main runs once, before anything else touches the device.
     let status = unsafe { net_start() };
     if status < 0 {

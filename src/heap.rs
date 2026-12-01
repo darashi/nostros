@@ -1,6 +1,5 @@
 use core::alloc::{GlobalAlloc, Layout};
-use core::cell::UnsafeCell;
-use core::ptr;
+use core::{ptr, slice};
 
 use crate::sync::Mutex;
 
@@ -11,7 +10,7 @@ const HEAP_SIZE: usize = 96 * 1024 * 1024;
 
 // Each power-of-two region has a binary buddy tree, indexed from 1. A zero
 // node is wholly free, a one is occupied, and larger values encode the
-// largest free block below the node. Untouched trees live entirely in BSS.
+// largest free block below the node.
 fn available(node: u8, level: u8) -> u8 {
     if node == 0 { level } else { node - 1 }
 }
@@ -67,53 +66,72 @@ fn block_size(layout: Layout) -> Option<usize> {
         .checked_next_power_of_two()
 }
 
-#[repr(align(4096))]
-struct Arena<const N: usize>(UnsafeCell<[u8; N]>);
-
-struct Heap<const N: usize, const TREE: usize> {
-    arena: Arena<N>,
-    trees: Mutex<[u8; TREE]>,
+// The arena and, right after it, its trees: memory handed over once at boot.
+struct Region {
+    arena: *mut u8,
+    trees: &'static mut [u8],
 }
 
-// SAFETY: The trees grant exclusive ownership of disjoint blocks in the arena.
-unsafe impl<const N: usize, const TREE: usize> Sync for Heap<N, TREE> {}
+// SAFETY: The region is owned by the heap, and its mutex serializes all access.
+unsafe impl Send for Region {}
 
-impl<const N: usize, const TREE: usize> Heap<N, TREE> {
+// Allocations fail until init hands the heap its memory.
+struct Heap<const N: usize> {
+    region: Mutex<Option<Region>>,
+}
+
+impl<const N: usize> Heap<N> {
     const FIRST: usize = N.next_power_of_two() / 2;
+    const TREE: usize = 2 * N / MIN_BLOCK;
+    const BYTES: usize = N + Self::TREE;
 
     const fn new() -> Self {
         assert!(Self::FIRST.is_multiple_of(ALIGN));
         assert!((N - Self::FIRST).is_power_of_two() && N - Self::FIRST >= MIN_BLOCK);
-        assert!(TREE == 2 * N / MIN_BLOCK);
         Self {
-            arena: Arena(UnsafeCell::new([0; N])),
-            trees: Mutex::new([0; TREE]),
+            region: Mutex::new(None),
         }
+    }
+
+    /// # Safety
+    /// `memory` must be ALIGN-aligned, valid for `BYTES` bytes and owned by the heap forever.
+    unsafe fn init(&self, memory: *mut u8) {
+        // SAFETY: The caller hands over `BYTES` bytes, and the trees follow the arena.
+        let trees = unsafe { slice::from_raw_parts_mut(memory.add(N), Self::TREE) };
+        trees.fill(0);
+        *self.region.lock() = Some(Region {
+            arena: memory,
+            trees,
+        });
     }
 }
 
 // SAFETY: alloc rounds each layout to a sufficiently large, aligned block.
-// Both operations hold the same tree lock and never allocate recursively.
-unsafe impl<const N: usize, const TREE: usize> GlobalAlloc for Heap<N, TREE> {
+// Both operations hold the same lock and never allocate recursively.
+unsafe impl<const N: usize> GlobalAlloc for Heap<N> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let Some(block) = block_size(layout) else {
             return ptr::null_mut();
         };
-        let mut trees = self.trees.lock();
+        let mut region = self.region.lock();
+        let Some(Region { arena, trees }) = region.as_mut() else {
+            return ptr::null_mut();
+        };
         let (first, second) = trees.split_at_mut(2 * Self::FIRST / MIN_BLOCK);
         let Some(offset) =
             take(first, block).or_else(|| take(second, block).map(|n| Self::FIRST + n))
         else {
             return ptr::null_mut();
         };
-        let base = self.arena.0.get().cast::<u8>().wrapping_add(offset);
+        let base = arena.wrapping_add(offset);
         base.wrapping_add(base.align_offset(layout.align()))
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        let offset = ptr.addr() - self.arena.0.get().addr();
         let block = block_size(layout).unwrap();
-        let mut trees = self.trees.lock();
+        let mut region = self.region.lock();
+        let Region { arena, trees } = region.as_mut().unwrap();
+        let offset = ptr.addr() - arena.addr();
         let (first, second) = trees.split_at_mut(2 * Self::FIRST / MIN_BLOCK);
         if offset < Self::FIRST {
             release(first, block, offset);
@@ -125,16 +143,79 @@ unsafe impl<const N: usize, const TREE: usize> GlobalAlloc for Heap<N, TREE> {
 
 #[cfg(not(test))]
 #[global_allocator]
-static HEAP: Heap<HEAP_SIZE, { 2 * HEAP_SIZE / MIN_BLOCK }> = Heap::new();
+static HEAP: Heap<HEAP_SIZE> = Heap::new();
+
+// A static arena would stretch the kernel image past 8 MiB, and UEFI firmware such as OVMF
+// keeps memory there, so Limine refuses to load the kernel. Take the arena from the free
+// memory instead, in a Unikraft constructor, which runs before ukboot hands the rest of the
+// free memory to its own allocator.
+#[cfg(not(test))]
+unsafe extern "C" {
+    fn ukplat_memregion_alloc(size: usize, kind: core::ffi::c_int, flags: u16) -> *mut u8;
+}
+
+#[cfg(not(test))]
+extern "C" fn reserve() {
+    const UKPLAT_MEMRT_RESERVED: core::ffi::c_int = 0x2;
+    const UKPLAT_MEMRF_READ_WRITE: u16 = 0x3;
+    // SAFETY: Constructors run once, on the boot CPU, while the memory regions are still free.
+    let memory = unsafe {
+        ukplat_memregion_alloc(
+            Heap::<HEAP_SIZE>::BYTES,
+            UKPLAT_MEMRT_RESERVED,
+            UKPLAT_MEMRF_READ_WRITE,
+        )
+    };
+    if !memory.is_null() {
+        // SAFETY: The region is page-aligned and taken out of the free memory for good.
+        unsafe { HEAP.init(memory) };
+    }
+}
+
+#[cfg(not(test))]
+#[used]
+#[unsafe(link_section = ".uk_ctortab0")]
+static RESERVE: extern "C" fn() = reserve;
+
+/// Whether the constructor found room for the heap.
+#[cfg(not(test))]
+pub(crate) fn reserved() -> bool {
+    HEAP.region.lock().is_some()
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn heap() -> &'static Heap<49152> {
+        let heap = Box::leak(Box::new(Heap::new()));
+        let layout = Layout::from_size_align(Heap::<49152>::BYTES, ALIGN).unwrap();
+        // SAFETY: The leaked block is aligned, large enough and never used elsewhere.
+        unsafe { heap.init(std::alloc::alloc(layout)) };
+        heap
+    }
+
+    fn trees_empty(heap: &Heap<49152>) -> bool {
+        heap.region
+            .lock()
+            .as_ref()
+            .unwrap()
+            .trees
+            .iter()
+            .all(|&n| n == 0)
+    }
+
+    #[test]
+    fn allocation_fails_before_init() {
+        let heap = Heap::<49152>::new();
+        // SAFETY: The layout is nonempty.
+        assert!(unsafe { heap.alloc(Layout::new::<u64>()) }.is_null());
+    }
+
     #[test]
     fn mixed_alignments_fit_through_repeated_allocation_and_release() {
-        static HEAP: Heap<49152, 3072> = Heap::new();
-        let base = HEAP.arena.0.get().addr();
+        let heap = heap();
+        let base = heap.region.lock().as_ref().unwrap().arena.addr();
         let mut live: Vec<(*mut u8, Layout)> = Vec::new();
         let mut seq = 7_u32;
         for _ in 0..4000 {
@@ -142,13 +223,13 @@ mod tests {
             if !live.is_empty() && seq.is_multiple_of(3) {
                 let (p, layout) = live.swap_remove(seq as usize % live.len());
                 // SAFETY: The pointer and layout came from this heap.
-                unsafe { HEAP.dealloc(p, layout) };
+                unsafe { heap.dealloc(p, layout) };
                 continue;
             }
             let layout =
                 Layout::from_size_align(1 + (seq >> 8) as usize % 4096, 1 << (seq % 15)).unwrap();
             // SAFETY: The layout is nonempty. Each live entry owns one allocation.
-            let p = unsafe { HEAP.alloc(layout) };
+            let p = unsafe { heap.alloc(layout) };
             if p.is_null() {
                 continue;
             }
@@ -165,42 +246,42 @@ mod tests {
         }
         for (p, layout) in live {
             // SAFETY: Each remaining allocation is returned exactly once.
-            unsafe { HEAP.dealloc(p, layout) };
+            unsafe { heap.dealloc(p, layout) };
         }
-        assert!(HEAP.trees.lock().iter().all(|&n| n == 0));
+        assert!(trees_empty(heap));
     }
 
     #[test]
     fn allocations_stay_disjoint_and_reuse_coalesced_space() {
-        static HEAP: Heap<49152, 3072> = Heap::new();
+        let heap = heap();
         let small = Layout::from_size_align(27, 16).unwrap();
         let mut blocks = Vec::new();
         // SAFETY: Each successful allocation is used within its layout and freed once.
         unsafe {
             for n in 0..49152 / MIN_BLOCK {
-                let p = HEAP.alloc(small);
+                let p = heap.alloc(small);
                 assert!(!p.is_null() && p.addr().is_multiple_of(16));
                 p.write_bytes(n as u8, small.size());
                 blocks.push(p);
             }
-            assert!(HEAP.alloc(small).is_null());
+            assert!(heap.alloc(small).is_null());
             for i in (0..blocks.len())
                 .step_by(2)
                 .chain((1..blocks.len()).step_by(2))
             {
                 assert_eq!(*blocks[i].add(small.size() - 1), i as u8);
-                HEAP.dealloc(blocks[i], small);
+                heap.dealloc(blocks[i], small);
             }
             let first = Layout::from_size_align(32768, ALIGN).unwrap();
             let second = Layout::from_size_align(4097, 8192).unwrap();
-            let a = HEAP.alloc(first);
-            let b = HEAP.alloc(second);
+            let a = heap.alloc(first);
+            let b = heap.alloc(second);
             assert!(!a.is_null() && a.addr().is_multiple_of(ALIGN));
             assert!(!b.is_null() && b.addr().is_multiple_of(8192));
-            assert!(HEAP.alloc(small).is_null());
-            HEAP.dealloc(b, second);
-            HEAP.dealloc(a, first);
+            assert!(heap.alloc(small).is_null());
+            heap.dealloc(b, second);
+            heap.dealloc(a, first);
         }
-        assert!(HEAP.trees.lock().iter().all(|&n| n == 0));
+        assert!(trees_empty(heap));
     }
 }
