@@ -1,6 +1,6 @@
 # nostros
 
-nostros is an in-memory Nostr relay. It accepts NIP-01 messages over WebSocket at `/` and verifies each event's canonical SHA-256 ID and BIP-340 signature before accepting it. The Rust server links directly into Unikraft and uses lwIP for networking. [NIP-01 revision implemented](https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/01.md)
+nostros is an in-memory Nostr relay. It accepts NIP-01 messages over WebSocket at `/` and verifies each event's canonical SHA-256 ID and BIP-340 signature before accepting it. The Rust server and [lwIP](https://github.com/lwip-tcpip/lwip) run on Unikraft in one event loop over virtio-net. [NIP-01 revision implemented](https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/01.md)
 
 ## Run
 
@@ -10,7 +10,7 @@ On x86_64 Linux with Nix flakes enabled, run the following command from the repo
 nix run
 ```
 
-QEMU starts with 256 MiB of RAM and forwards the host's loopback port 8080 to guest TCP port 80. Clients connect to `ws://127.0.0.1:8080/`. Set `PORT` to use another host port. A plain HTTP GET on the same path returns `Hello, world!` and a newline for health checks.
+The guest configures its IPv4 address, netmask and default gateway over DHCP and prints the leased address on the console. There is no static address configuration, so the guest's network must offer DHCP. QEMU starts with 256 MiB of RAM, serves the lease from its user-mode network and forwards the host's loopback port 8080 to guest TCP port 80. Clients connect to `ws://127.0.0.1:8080/`. Set `PORT` to use another host port. A plain HTTP GET on the same path returns `Hello, world!` and a newline for health checks.
 
 With the Nostr CLI `nak` installed, publish a signed note and read it back from a second terminal.
 
@@ -36,6 +36,7 @@ Each history query walks events from newest to oldest, applies each filter's own
 
 | Resource | Limit |
 | --- | --- |
+| TCP connections | 64 per instance |
 | WebSocket sessions | 32 per instance |
 | Incoming WebSocket message | 64 KiB of UTF-8 JSON text |
 | Commands per connection | 20 per second with a burst of 40 |
@@ -48,12 +49,12 @@ Each history query walks events from newest to oldest, applies each filter's own
 
 A single initial query returns up to 479 events when the delivery queue is empty. The relay reserves room for `EOSE` and live traffic. Clients fetching older history can narrow the time range or use more selective filters. If a live reader exhausts its outgoing queue, the relay closes that connection so the client can resubscribe and request missed history.
 
-A worker owns each socket. Socket writes have a three-second timeout, and the server checks idle peers with WebSocket pings. To serve `wss://`, terminate TLS at a reverse proxy and forward WebSocket upgrades to the guest's `/`. Configure the proxy to allow long-lived connections and preserve text frames.
+One lwIP listener serves port 80. Its accept callback hands each new connection to the relay. Plain HTTP requests can still be served when all 32 WebSocket sessions are open. lwIP reserves a shared pool of TCP control blocks and segment descriptors. It allocates packet data as bytes arrive or enter the send queue. A connection whose pending output makes no progress for three seconds is reset, which frees its session even when the client stops reading. The server checks idle peers with WebSocket pings. To serve `wss://`, terminate TLS at a reverse proxy and forward WebSocket upgrades to the guest's `/`. Configure the proxy to allow long-lived connections and preserve text frames.
 
 ## Build and test
 
 `nix build` writes the bootable kernel to `result/nostros_qemu-x86_64`. Press Ctrl+C in the QEMU terminal to stop a running guest.
 
-The relay and its tests have no external Cargo dependencies. The kernel uses Rust's `core` and `alloc`. The guest test client runs on the host and uses `std`. The flake supplies the Rust toolchain, Unikraft, lwIP and QEMU.
+The kernel uses Rust's `core` and `alloc` and links lwIP's C implementation. The guest test client runs on the host and uses `std`. Both Cargo packages build without external crates. The flake supplies the Rust toolchain, Unikraft, lwIP and QEMU.
 
-Run `nix flake check` for the full suite, or `nix develop -c cargo test --frozen --release --lib` for the unit tests alone. The unit tests include the BIP-340 verification vectors. The integration tests in `tests/guest` boot a fresh kernel per test and connect over TCP. They replay events signed with rust-nostr and check publishing, history queries, live delivery, connection limits and loss of history after a restart.
+Run `nix flake check` for the full suite, or `nix develop -c cargo test --frozen --release --lib` for the unit tests alone. The Rust unit tests cover the BIP-340 verification vectors, protocol handling and connection state transitions. The integration tests in `tests/guest` boot a fresh kernel per test and connect over TCP. They replay events signed with rust-nostr and check publishing, history queries, live delivery, connection limits, back-to-back HTTP requests, release of a stalled reader's session and loss of history after a restart.
