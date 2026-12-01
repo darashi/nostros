@@ -2,7 +2,7 @@
 
 use core::ffi::{c_char, c_int, c_void};
 use core::fmt::Write;
-use core::net::Ipv4Addr;
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::panic::PanicInfo;
 use core::{ptr, slice};
 
@@ -126,15 +126,18 @@ impl Write for Console {
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn relay_address(family: u8, bytes: *const u8, prefix: u8, added: c_int) {
-    if family != 4 {
-        return;
-    }
-    // SAFETY: lwIP provides the four network-order bytes of an IPv4 address.
-    let address = Ipv4Addr::from(unsafe { *bytes.cast::<[u8; 4]>() });
+    // SAFETY: lwIP provides the network-order bytes of the indicated address family.
+    let address = match family {
+        4 => IpAddr::V4(Ipv4Addr::from(unsafe { *bytes.cast::<[u8; 4]>() })),
+        6 => IpAddr::V6(Ipv6Addr::from(unsafe { *bytes.cast::<[u8; 16]>() })),
+        _ => return,
+    };
     let _ = if added != 0 {
         writeln!(Console, "Listening on {address}/{prefix}, port 80\r")
-    } else {
+    } else if address.is_ipv4() {
         writeln!(Console, "Lost the DHCP lease\r")
+    } else {
+        writeln!(Console, "Lost IPv6 address {address}/{prefix}\r")
     };
 }
 

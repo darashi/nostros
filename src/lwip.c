@@ -12,6 +12,7 @@
 #include "device.h"
 #include "lwip/dhcp.h"
 #include "lwip/etharp.h"
+#include "lwip/ethip6.h"
 #include "lwip/init.h"
 #include "lwip/mem.h"
 #include "lwip/tcp.h"
@@ -48,8 +49,9 @@ static err_t interface_init(struct netif *netif)
 	netif->hwaddr_len = ETH_HWADDR_LEN;
 	memcpy(netif->hwaddr, netif->state, ETH_HWADDR_LEN);
 	netif->state = NULL;
-	netif->flags = NETIF_FLAG_BROADCAST | NETIF_FLAG_ETHARP | NETIF_FLAG_ETHERNET;
+	netif->flags = NETIF_FLAG_BROADCAST | NETIF_FLAG_ETHARP | NETIF_FLAG_ETHERNET | NETIF_FLAG_MLD6;
 	netif->output = etharp_output;
+	netif->output_ip6 = ethip6_output;
 	netif->linkoutput = device_output;
 	return ERR_OK;
 }
@@ -57,7 +59,6 @@ static err_t interface_init(struct netif *netif)
 static void address_changed(struct netif *netif, netif_nsc_reason_t reason,
 			    const netif_ext_callback_args_t *args)
 {
-	LWIP_UNUSED_ARG(args);
 	if (reason & (LWIP_NSC_IPV4_ADDRESS_CHANGED | LWIP_NSC_IPV4_NETMASK_CHANGED)) {
 		const ip4_addr_t *ip = netif_ip4_addr(netif);
 		u32_t mask = lwip_ntohl(netif_ip4_netmask(netif)->addr);
@@ -67,6 +68,15 @@ static void address_changed(struct netif *netif, netif_nsc_reason_t reason,
 			mask <<= 1;
 		}
 		relay_address(4, (const uint8_t *)&ip->addr, prefix, !ip4_addr_isany(ip));
+	}
+	if (reason & LWIP_NSC_IPV6_ADDR_STATE_CHANGED) {
+		int idx = args->ipv6_addr_state_changed.addr_index;
+		int old = ip6_addr_isvalid(args->ipv6_addr_state_changed.old_state);
+		int valid = ip6_addr_isvalid(netif_ip6_addr_state(netif, idx));
+		if (old != valid) {
+			const ip6_addr_t *ip = netif_ip6_addr(netif, idx);
+			relay_address(6, (const uint8_t *)ip->addr, 64, !!valid);
+		}
 	}
 }
 
@@ -141,13 +151,14 @@ int net_start(void)
 		return -8;
 	netif_set_default(&iface);
 	netif_add_ext_callback(&address_callback, address_changed);
+	netif_create_ip6_linklocal_address(&iface, 1);
 	netif_set_up(&iface);
 	netif_set_link_up(&iface);
 
-	pcb = tcp_new();
+	pcb = tcp_new_ip_type(IPADDR_TYPE_ANY);
 	if (!pcb)
 		return -10;
-	if (tcp_bind(pcb, IP_ADDR_ANY, 80) != ERR_OK ||
+	if (tcp_bind(pcb, IP_ANY_TYPE, 80) != ERR_OK ||
 	    !(listener = tcp_listen_with_backlog(pcb, MEMP_NUM_TCP_PCB))) {
 		tcp_abort(pcb);
 		return -11;

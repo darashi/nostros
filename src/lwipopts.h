@@ -11,6 +11,13 @@
 
 #define LWIP_DHCP                  1
 #define LWIP_NETIF_EXT_STATUS_CALLBACK 1
+#define LWIP_IPV6                  1
+/* A 64-bit reassembly helper doesn't fit in the 8-byte fragment header. */
+#define IPV6_FRAG_COPYHEADER       1
+/* Only the link-local address, without duplicate address detection. */
+#define LWIP_IPV6_NUM_ADDRESSES    1
+#define LWIP_IPV6_AUTOCONFIG       0
+#define LWIP_IPV6_DUP_DETECT_ATTEMPTS 0
 
 /* Packet data comes from the Unikraft heap on demand. Protocol state and
  * segment descriptors have bounded pools shared by the connections. */
@@ -27,5 +34,6 @@
 #define CHECKSUM_CHECK_IP          0
 #define CHECKSUM_CHECK_TCP         0
 #define CHECKSUM_CHECK_UDP         0
+#define CHECKSUM_CHECK_ICMP6       0
 
 #endif
