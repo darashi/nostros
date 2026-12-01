@@ -5,6 +5,7 @@ mod fixture;
 #[path = "../../src/json.rs"]
 mod json;
 mod live;
+mod pool;
 mod wire;
 
 use std::env;

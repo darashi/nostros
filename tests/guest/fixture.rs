@@ -102,3 +102,10 @@ pub fn raw(name: &str) -> &'static str {
 pub fn event(name: &str) -> Event {
     Event::parse(raw(name))
 }
+
+pub fn all() -> impl Iterator<Item = Event> {
+    include_str!("data/events.tsv")
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(_, raw)| Event::parse(raw))
+}

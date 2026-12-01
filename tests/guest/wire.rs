@@ -17,6 +17,10 @@ pub struct Ws {
 
 impl Ws {
     fn send_frame(&mut self, opcode: u8, fin: bool, payload: &[u8]) {
+        self.try_send_frame(opcode, fin, payload).unwrap();
+    }
+
+    fn try_send_frame(&mut self, opcode: u8, fin: bool, payload: &[u8]) -> io::Result<()> {
         let mut frame = Vec::with_capacity(payload.len() + 14);
         frame.push(opcode | if fin { 0x80 } else { 0 });
         match payload.len() {
@@ -34,7 +38,7 @@ impl Ws {
         self.random.read_exact(&mut mask).unwrap();
         frame.extend(mask);
         frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
-        self.socket.get_mut().write_all(&frame).unwrap();
+        self.socket.get_mut().write_all(&frame)
     }
 
     fn read_frame(&mut self) -> (u8, bool, Vec<u8>) {
@@ -134,6 +138,14 @@ pub fn connect(guest: &Guest) -> Ws {
 
 pub fn send(ws: &mut Ws, text: &str) {
     ws.send_frame(1, true, text.as_bytes());
+}
+
+pub fn try_send(ws: &mut Ws, text: &str) -> io::Result<()> {
+    ws.try_send_frame(1, true, text.as_bytes())
+}
+
+pub fn try_ping(ws: &mut Ws, payload: &[u8]) -> io::Result<()> {
+    ws.try_send_frame(9, true, payload)
 }
 
 #[derive(Debug, PartialEq, Eq)]
