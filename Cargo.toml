@@ -3,4 +3,13 @@ name = "nostros"
 version = "0.1.0"
 edition = "2024"
 
-[dependencies]
+[lib]
+crate-type = ["staticlib"]
+test = false
+doctest = false
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

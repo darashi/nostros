@@ -1,0 +1,6 @@
+config APPNOSTROS
+	bool
+	default y
+	select LIBUKBOOT_DISABLE_WEAK_MAIN
+	select LIBUKCONSOLE
+	select LIBUKPM
