@@ -1,0 +1,8 @@
+--- a/src/core/ipv6/nd6.c
++++ b/src/core/ipv6/nd6.c
+@@ -737,4 +737,4 @@
+-        if (!ip6_addr_islinklocal(&prefix_addr)) {
++        if (!ip6_addr_islinklocal(&prefix_addr) && !ip6_addr_ismulticast(&prefix_addr)) {
+           if ((prefix_opt->flags & ND6_PREFIX_FLAG_ON_LINK) &&
+               (prefix_opt->prefix_length == 64)) {
+             /* Add to on-link prefix list. */
