@@ -1,5 +1,5 @@
 use crate::Guest;
-use crate::fixture::{array, event, quoted, raw};
+use crate::fixture::{Event, array, event, quoted, raw, signed};
 use crate::wire::{Reply, assert_reason, connect, publish, receive, receive_text, send, subscribe};
 
 #[test]
@@ -94,6 +94,61 @@ fn history_filters() {
         [older]
     );
     assert!(subscribe(&mut ws, "q", &[&live_only]).is_empty());
+}
+
+#[test]
+fn concurrent_requests_each_get_their_whole_history() {
+    let guest = Guest::boot();
+    let base = 1_700_000_000;
+    let history: Vec<_> = (0..200)
+        .map(|n| signed(1, base + n, &format!("concurrent {n}")))
+        .collect();
+    // Each writer stays within the burst of its command rate limit.
+    for batch in history.chunks(40) {
+        let mut writer = connect(&guest);
+        for event in batch {
+            publish(&mut writer, event, Some(true));
+        }
+    }
+    let ids = |events: &[Event]| -> Vec<_> {
+        events
+            .iter()
+            .rev()
+            .map(|e| e.field("id").to_owned())
+            .collect()
+    };
+    // Together the requests match 700 events, more than one queue holds.
+    let requests = [
+        ("all", "{}".to_owned(), ids(&history)),
+        ("kind", r#"{"kinds":[1]}"#.to_owned(), ids(&history)),
+        ("newest", r#"{"limit":150}"#.to_owned(), ids(&history[50..])),
+        (
+            "since",
+            format!(r#"{{"since":{}}}"#, base + 50),
+            ids(&history[50..]),
+        ),
+    ];
+    let mut reader = connect(&guest);
+    for (sub, filter, _) in &requests {
+        send(&mut reader, &format!(r#"["REQ","{sub}",{filter}]"#));
+    }
+    let mut received = requests.each_ref().map(|_| Vec::new());
+    let mut open = requests.len();
+    while open > 0 {
+        let (sub, event) = match receive(&mut reader) {
+            Reply::Event(sub, event) => (sub, Some(event)),
+            Reply::Eose(sub) => (sub, None),
+            reply => panic!("expected history, got {reply:?}"),
+        };
+        let n = requests.iter().position(|r| r.0 == sub).unwrap();
+        match event {
+            Some(event) => received[n].push(event.field("id").to_owned()),
+            None => open -= 1,
+        }
+    }
+    for ((sub, _, expected), received) in requests.iter().zip(&received) {
+        assert_eq!(received, expected, "{sub}");
+    }
 }
 
 #[test]

@@ -35,27 +35,36 @@ fn slow_reader_receives_its_whole_history() {
     let expected: Vec<_> = history.iter().rev().map(|e| e.field("id")).collect();
 
     // Four copies of the history make about 6.4 MB, more than the guest, QEMU and the host
-    // buffer for one socket. Each request follows the previous EOSE, since one copy of about
-    // 1.6 MB is most of what the relay queues for a connection at a time.
+    // buffer for one socket. The requests go out together, so their replays share the relay's
+    // queue for this connection.
     let mut reader = connect_with_receive_buffer(&guest, 4096);
     let subs = ["h0", "h1", "h2", "h3"];
-    for (n, sub) in subs.into_iter().enumerate() {
+    for sub in subs {
         send(&mut reader, &format!(r#"["REQ","{sub}",{{}}]"#));
+    }
+    let mut received = subs.map(|_| Vec::new());
+    let mut open = subs.len();
+    let mut count = 0;
+    while open > 0 {
         // Twice stop reading for 4 s, and otherwise read slowly.
-        if n % 2 == 0 {
+        if count == 0 || count == 2 * history.len() {
             thread::sleep(Duration::from_secs(4));
         }
-        let mut received = Vec::new();
-        loop {
-            match receive(&mut reader) {
-                Reply::Event(id, event) if id == sub => received.push(event),
-                Reply::Eose(id) if id == sub => break,
-                reply => panic!("expected history for {sub}, got {reply:?}"),
-            }
-            thread::sleep(Duration::from_millis(10));
+        count += 1;
+        let (sub, event) = match receive(&mut reader) {
+            Reply::Event(sub, event) => (sub, Some(event)),
+            Reply::Eose(sub) => (sub, None),
+            reply => panic!("expected history, got {reply:?}"),
+        };
+        let n = subs.iter().position(|s| *s == sub).unwrap();
+        match event {
+            Some(event) => received[n].push(event.field("id").to_owned()),
+            None => open -= 1,
         }
-        let received: Vec<_> = received.iter().map(|e| e.field("id")).collect();
-        assert_eq!(received, expected, "{sub}");
+        thread::sleep(Duration::from_millis(10));
+    }
+    for (sub, received) in subs.iter().zip(&received) {
+        assert_eq!(received, &expected, "{sub}");
     }
     assert!(subscribe(&mut reader, "after", &[r#"{"ids":[]}"#]).is_empty());
 }
