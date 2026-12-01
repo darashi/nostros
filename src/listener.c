@@ -1,11 +1,15 @@
 #include <lwip/sockets.h>
 #include <lwip/def.h>
+#include <errno.h>
 #include <netinet/in.h>
 #include <sys/time.h>
 #include <uk/sched.h>
+#include <uk/semaphore.h>
+
+static struct uk_semaphore workers;
 
 /* Keep socket constants and C structure layouts on the lwIP side of the FFI. */
-int http_listen(uint16_t port)
+int http_listen(uint16_t port, unsigned int max_clients)
 {
 	const struct sockaddr_in address = {
 		.sin_family = AF_INET,
@@ -16,6 +20,7 @@ int http_listen(uint16_t port)
 
 	if (fd < 0)
 		return -1;
+	uk_semaphore_init(&workers, max_clients);
 	if (lwip_bind(fd, (const struct sockaddr *)&address, sizeof(address)) < 0 ||
 	    lwip_listen(fd, 8) < 0) {
 		lwip_close(fd);
@@ -24,27 +29,52 @@ int http_listen(uint16_t port)
 	return fd;
 }
 
-int http_set_read_timeout(int fd, int seconds)
+int http_set_read_timeout(int fd, unsigned int ms)
 {
-	const struct timeval timeout = { .tv_sec = seconds };
+	const struct timeval timeout = {
+		.tv_sec = ms / 1000, .tv_usec = (ms % 1000) * 1000,
+	};
 
 	return lwip_setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 }
 
+ssize_t http_recv(int fd, void *buf, size_t len, int nonblocking)
+{
+	ssize_t n = lwip_recv(fd, buf, len, nonblocking ? MSG_DONTWAIT : 0);
+
+	if (n < 0 && (errno == EWOULDBLOCK || errno == ETIMEDOUT))
+		return -2;
+	return n;
+}
+
 extern void http_serve(int fd);
+
+void http_yield(void)
+{
+	uk_sched_yield();
+}
 
 static void serve_client(void *arg)
 {
 	int fd = (int)(intptr_t)arg;
+	const struct timeval timeout = { .tv_sec = 3 };
 
-	http_serve(fd);
+	if (lwip_setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0)
+		http_serve(fd);
 	lwip_close(fd);
+	uk_semaphore_up(&workers);
 	uk_sched_thread_exit();
 }
 
 void http_start_client(int fd)
 {
-	if (!uk_sched_thread_create(uk_sched_current(), serve_client,
-				    (void *)(intptr_t)fd, "http-client"))
+	if (!uk_semaphore_down_try(&workers)) {
 		lwip_close(fd);
+		return;
+	}
+	if (!uk_sched_thread_create(uk_sched_current(), serve_client,
+				    (void *)(intptr_t)fd, "http-client")) {
+		lwip_close(fd);
+		uk_semaphore_up(&workers);
+	}
 }

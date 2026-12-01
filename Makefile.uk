@@ -1,7 +1,7 @@
 $(eval $(call addlib,appnostros))
 APPNOSTROS_SRCS-y += $(APP_BASE)/src/listener.c
-# Enable per-connection read timeouts in lwIP and its callers.
-CFLAGS-y += -DLWIP_SO_RCVTIMEO=1
+# Bound socket reads and writes in lwIP and its callers.
+CFLAGS-y += -DLWIP_SO_RCVTIMEO=1 -DLWIP_SO_SNDTIMEO=1
 
 RUST_TARGET := x86_64-unknown-none
 CARGO_OUT := $(BUILD_DIR)/cargo
@@ -10,6 +10,6 @@ UK_ALIBS-y += $(RUST_LIB)
 # ukboot's weak reference alone does not pull main out of a static archive.
 LDFLAGS-y += -Wl,--require-defined=main
 
-$(RUST_LIB): $(APP_BASE)/Cargo.toml $(APP_BASE)/Cargo.lock $(APP_BASE)/.cargo/config.toml $(APP_BASE)/src/lib.rs
+$(RUST_LIB): $(APP_BASE)/Cargo.toml $(APP_BASE)/Cargo.lock $(APP_BASE)/.cargo/config.toml $(wildcard $(APP_BASE)/src/*.rs $(APP_BASE)/src/protocol/*.rs)
 	cargo build --config $(APP_BASE)/.cargo/config.toml --manifest-path $(APP_BASE)/Cargo.toml --frozen --release \
 		--target $(RUST_TARGET) --target-dir $(CARGO_OUT)
