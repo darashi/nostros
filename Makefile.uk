@@ -1,3 +1,8 @@
+$(eval $(call addlib,appnostros))
+APPNOSTROS_SRCS-y += $(APP_BASE)/src/listener.c
+# Enable per-connection read timeouts in lwIP and its callers.
+CFLAGS-y += -DLWIP_SO_RCVTIMEO=1
+
 RUST_TARGET := x86_64-unknown-none
 CARGO_OUT := $(BUILD_DIR)/cargo
 RUST_LIB := $(CARGO_OUT)/$(RUST_TARGET)/release/libnostros.a
