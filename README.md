@@ -65,3 +65,13 @@ To measure event verification, JSON parsing and encoding, and WebSocket decoding
 ```sh
 nix develop -c cargo test --frozen --release --lib relay_paths_benchmark -- --ignored --nocapture
 ```
+
+## Boot from an ISO
+
+`nix build .#iso` writes a live ISO to `result/nostros.iso`. Limine boots the kernel from it under BIOS or UEFI, and `nix flake check` boots it from a virtual CD-ROM both ways and checks the HTTP response. A VPS that starts custom images from an ISO can run it directly if the virtual machine provides:
+
+- an x86_64 KVM guest with at least 128 MiB of RAM (256 MiB is tested), of which the relay heap takes 102 MiB;
+- a VirtIO PCI network adapter with the legacy interface, as QEMU's default transitional device offers;
+- an IPv4 address over DHCP, since the guest has no static or IPv6 configuration.
+
+Keep the ISO attached across reboots. The relay listens on port 80 of the leased address and prints it on the serial console.

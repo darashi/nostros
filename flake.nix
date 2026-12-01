@@ -55,29 +55,70 @@
           install -Dm644 build/nostros_qemu-x86_64 "$out/nostros_qemu-x86_64"
         '';
       };
-      runner = pkgs.writeShellScriptBin "run-nostros" ''
+      limine = pkgs.limine.override { buildCDs = true; };
+      # Limine boots the Multiboot kernel from a hybrid ISO under BIOS or UEFI, for VPS providers
+      # that start custom images from an ISO.
+      iso = pkgs.runCommand "nostros-live-iso" { nativeBuildInputs = [ pkgs.libisoburn ]; } ''
+        mkdir -p image/boot "$out"
+        cp ${kernel}/nostros_qemu-x86_64 image/boot/nostros
+        cp ${limine}/share/limine/limine-{bios.sys,bios-cd.bin,uefi-cd.bin} image/boot/
+        cat > image/boot/limine.conf <<'EOF'
+        timeout: 0
+        /nostros
+            protocol: multiboot1
+            path: boot():/boot/nostros
+        EOF
+        xorriso -as mkisofs -R -J -b boot/limine-bios-cd.bin \
+          -no-emul-boot -boot-load-size 4 -boot-info-table \
+          --efi-boot boot/limine-uefi-cd.bin -efi-boot-part --efi-boot-image \
+          --protective-msdos-label -o "$out/nostros.iso" image
+      '';
+      qemu = bootArgs: pkgs.writeShellScriptBin "run-nostros" ''
         exec ${pkgs.qemu_kvm}/bin/qemu-system-x86_64 \
           -display none -serial stdio -monitor none -no-reboot \
           -m 256M -cpu max -device virtio-net-pci,netdev=net0,disable-modern=on \
           -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:''${PORT:-8080}-:80" \
-          -kernel ${kernel}/nostros_qemu-x86_64 "$@"
+          ${bootArgs} "$@"
+      '';
+      runner = qemu "-kernel ${kernel}/nostros_qemu-x86_64";
+      # Boot the ISO from a virtual CD-ROM and check the HTTP response.
+      isoRunner = qemu "-boot order=d -cdrom ${iso}/nostros.iso";
+      isoHttp = name: port: vm: pkgs.runCommand name { nativeBuildInputs = [ pkgs.curl ]; } ''
+        export PORT=${port}
+        ${vm}/bin/run-nostros > serial.log 2>&1 &
+        guest=$!
+        trap 'kill "$guest" 2>/dev/null || true; wait "$guest" || true' EXIT
+        url="http://127.0.0.1:$PORT"
+        curl -fsS --retry 15 --retry-all-errors --retry-delay 1 --retry-max-time 30 \
+          --max-time 3 "$url/" -o body || { cat serial.log; exit 1; }
+        printf 'Hello, world!\n' | cmp - body
+        test "$(curl -sS --max-time 3 -o /dev/null -w '%{http_code}' "$url/missing")" = 404
+        touch "$out"
       '';
     in {
-      packages.${system}.default = kernel;
+      packages.${system} = {
+        default = kernel;
+        inherit iso;
+      };
       apps.${system}.default = {
         type = "app";
         program = "${runner}/bin/run-nostros";
         meta.description = "Boot nostros in QEMU";
       };
-      checks.${system}.http = pkgs.stdenv.mkDerivation {
-        name = "nostros-relay-tests";
-        src = self;
-        nativeBuildInputs = [ rust ];
-        NOSTROS_RUNNER = "${runner}/bin/run-nostros";
-        buildPhase = ''
-          cargo test --manifest-path tests/guest/Cargo.toml --frozen --release --test relay -- --test-threads=2
-        '';
-        installPhase = ''touch "$out"'';
+      checks.${system} = {
+        iso-http = isoHttp "nostros-iso-http" "18081" isoRunner;
+        iso-uefi-http = isoHttp "nostros-iso-uefi-http" "18082"
+          (qemu "-drive if=pflash,format=raw,readonly=on,file=${pkgs.OVMF.firmware} -boot order=d -cdrom ${iso}/nostros.iso");
+        http = pkgs.stdenv.mkDerivation {
+          name = "nostros-relay-tests";
+          src = self;
+          nativeBuildInputs = [ rust ];
+          NOSTROS_RUNNER = "${runner}/bin/run-nostros";
+          buildPhase = ''
+            cargo test --manifest-path tests/guest/Cargo.toml --frozen --release --test relay -- --test-threads=2
+          '';
+          installPhase = ''touch "$out"'';
+        };
       };
       devShells.${system}.default = pkgs.mkShell { packages = [ rust ]; };
     };
