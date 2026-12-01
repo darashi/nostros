@@ -53,6 +53,7 @@ static err_t interface_init(struct netif *netif)
 	netif->output = etharp_output;
 	netif->output_ip6 = ethip6_output;
 	netif->linkoutput = device_output;
+	netif_set_ip6_autoconfig_enabled(netif, 1);
 	return ERR_OK;
 }
 
