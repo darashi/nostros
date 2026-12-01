@@ -1,0 +1,15 @@
+[package]
+name = "nostros-guest-tests"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[test]]
+name = "relay"
+path = "relay.rs"
+
+[dev-dependencies]
+nostr = "0.44.8"
+serde_json = "1"
+tempfile = "3"
+tungstenite = "0.29"

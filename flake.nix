@@ -77,31 +77,17 @@
         program = "${runner}/bin/run-nostros";
         meta.description = "Boot nostros in QEMU";
       };
-      checks.${system}.http = pkgs.runCommand "nostros-http" {
-        nativeBuildInputs = [ pkgs.curl pkgs.nak (pkgs.python3.withPackages (ps: [ ps.websockets ps.coincurve ])) ];
-      } ''
-        export PORT=18080
-        url="http://127.0.0.1:$PORT"
-        boot_guest() {
-          ${runner}/bin/run-nostros > serial.log 2>&1 &
-          guest=$!
-          curl -fsS --retry 15 --retry-all-errors --retry-delay 1 --retry-max-time 30 \
-            --max-time 3 "$url/" -o body || { cat serial.log; exit 1; }
-        }
-        stop_guest() {
-          kill "$guest" 2>/dev/null || true
-          wait "$guest" || true
-        }
-        trap stop_guest EXIT
-        boot_guest
-        printf 'Hello, world!\n' | cmp - body
-        test "$(curl -sS --max-time 3 -o /dev/null -w '%{http_code}' "$url/missing")" = 404
-        python ${./tests/websocket.py} || { cat serial.log; exit 1; }
-        stop_guest
-        boot_guest
-        python ${./tests/websocket.py} --empty || { cat serial.log; exit 1; }
-        touch "$out"
-      '';
+      checks.${system}.http = pkgs.stdenv.mkDerivation {
+        name = "nostros-relay-tests";
+        src = ./tests/guest;
+        cargoDeps = pkgs.rustPlatform.importCargoLock { lockFile = ./tests/guest/Cargo.lock; };
+        nativeBuildInputs = [ rust pkgs.rustPlatform.cargoSetupHook ];
+        NOSTROS_RUNNER = "${runner}/bin/run-nostros";
+        buildPhase = ''
+          cargo test --frozen --release --test relay -- --test-threads=2
+        '';
+        installPhase = ''touch "$out"'';
+      };
       devShells.${system}.default = pkgs.mkShell { packages = [ rust ]; };
     };
 }
