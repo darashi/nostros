@@ -1,5 +1,5 @@
 {
-  description = "Rust HTTP hello world server on Unikraft";
+  description = "Rust HTTP and WebSocket hello world server on Unikraft";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
@@ -35,7 +35,8 @@
         version = "0.1.0";
         src = unikraft;
         patches = [ ./patches/unikraft-pic-cascade.patch ];
-        nativeBuildInputs = with pkgs; [ rust bison flex inetutils perl python3 unzip wget which ];
+        cargoDeps = pkgs.rustPlatform.importCargoLock { lockFile = ./Cargo.lock; };
+        nativeBuildInputs = with pkgs; [ rust rustPlatform.cargoSetupHook bison flex inetutils perl python3 unzip wget which ];
         # Unikraft 0.21 uses pre-C23 declarations for its constructor table.
         UK_CFLAGS = "-std=gnu17";
         UK_ASFLAGS = "-Wa,--noexecstack";
@@ -43,6 +44,7 @@
         # Unikraft has already stripped and wrapped the kernel for Multiboot.
         dontFixup = true;
         postPatch = ''
+          ln -s ${./Cargo.lock} Cargo.lock
           patchShebangs support
         '';
         buildPhase = ''
@@ -74,7 +76,9 @@
         program = "${runner}/bin/run-nostros";
         meta.description = "Boot nostros in QEMU";
       };
-      checks.${system}.http = pkgs.runCommand "nostros-http" { nativeBuildInputs = [ pkgs.curl ]; } ''
+      checks.${system}.http = pkgs.runCommand "nostros-http" {
+        nativeBuildInputs = [ pkgs.curl (pkgs.python3.withPackages (ps: [ ps.websockets ])) ];
+      } ''
         export PORT=18080
         ${runner}/bin/run-nostros > serial.log 2>&1 &
         guest=$!
@@ -84,6 +88,7 @@
           --max-time 3 "$url/" -o body || { cat serial.log; exit 1; }
         printf 'Hello, world!\n' | cmp - body
         test "$(curl -sS --max-time 3 -o /dev/null -w '%{http_code}' "$url/missing")" = 404
+        python ${./tests/websocket.py}
         touch "$out"
       '';
       devShells.${system}.default = pkgs.mkShell { packages = [ rust ]; };

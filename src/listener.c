@@ -2,6 +2,7 @@
 #include <lwip/def.h>
 #include <netinet/in.h>
 #include <sys/time.h>
+#include <uk/sched.h>
 
 /* Keep socket constants and C structure layouts on the lwIP side of the FFI. */
 int http_listen(uint16_t port)
@@ -23,9 +24,27 @@ int http_listen(uint16_t port)
 	return fd;
 }
 
-int http_set_read_timeout(int fd)
+int http_set_read_timeout(int fd, int seconds)
 {
-	const struct timeval timeout = { .tv_sec = 3 };
+	const struct timeval timeout = { .tv_sec = seconds };
 
 	return lwip_setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+}
+
+extern void http_serve(int fd);
+
+static void serve_client(void *arg)
+{
+	int fd = (int)(intptr_t)arg;
+
+	http_serve(fd);
+	lwip_close(fd);
+	uk_sched_thread_exit();
+}
+
+void http_start_client(int fd)
+{
+	if (!uk_sched_thread_create(uk_sched_current(), serve_client,
+				    (void *)(intptr_t)fd, "http-client"))
+		lwip_close(fd);
 }

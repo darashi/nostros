@@ -3,6 +3,10 @@ name = "nostros"
 version = "0.1.0"
 edition = "2024"
 
+[dependencies]
+embedded-io = "0.7.1"
+embedded-io-websocket = "0.1.0"
+
 [lib]
 crate-type = ["staticlib"]
 test = false
