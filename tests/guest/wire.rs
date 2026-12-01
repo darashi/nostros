@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::os::fd::FromRawFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -17,10 +18,6 @@ pub struct Ws {
 
 impl Ws {
     fn send_frame(&mut self, opcode: u8, fin: bool, payload: &[u8]) {
-        self.try_send_frame(opcode, fin, payload).unwrap();
-    }
-
-    fn try_send_frame(&mut self, opcode: u8, fin: bool, payload: &[u8]) -> io::Result<()> {
         let mut frame = Vec::with_capacity(payload.len() + 14);
         frame.push(opcode | if fin { 0x80 } else { 0 });
         match payload.len() {
@@ -38,7 +35,7 @@ impl Ws {
         self.random.read_exact(&mut mask).unwrap();
         frame.extend(mask);
         frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
-        self.socket.get_mut().write_all(&frame)
+        self.socket.get_mut().write_all(&frame).unwrap();
     }
 
     fn read_frame(&mut self) -> (u8, bool, Vec<u8>) {
@@ -105,7 +102,68 @@ fn response_head(socket: &mut impl BufRead) -> io::Result<(u16, BTreeMap<String,
     Ok((status, headers))
 }
 
+/// Opens a TCP connection whose receive buffer is set to `bytes` before the handshake, so the
+/// window it advertises stays that small. `std` has no setter for it.
+fn tcp_with_receive_buffer(addr: SocketAddr, bytes: i32) -> io::Result<TcpStream> {
+    #[repr(C)]
+    struct SockaddrIn {
+        family: u16,
+        port: [u8; 2],
+        addr: [u8; 4],
+        zero: [u8; 8],
+    }
+    unsafe extern "C" {
+        fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
+        fn setsockopt(fd: i32, level: i32, name: i32, value: *const i32, len: u32) -> i32;
+        fn connect(fd: i32, addr: *const SockaddrIn, len: u32) -> i32;
+    }
+    const AF_INET: i32 = 2;
+    const SOCK_STREAM: i32 = 1;
+    const SOCK_CLOEXEC: i32 = 0o2000000;
+    const SOL_SOCKET: i32 = 1;
+    const SO_RCVBUF: i32 = 8;
+    let SocketAddr::V4(addr) = addr else {
+        panic!("expected an IPv4 address");
+    };
+    let check = |result: i32| match result {
+        0.. => Ok(result),
+        _ => Err(io::Error::last_os_error()),
+    };
+    let fd = check(unsafe { socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0) })?;
+    // The stream owns the descriptor from here on, so an error below closes it.
+    let stream = unsafe { TcpStream::from_raw_fd(fd) };
+    let size = size_of::<i32>() as u32;
+    check(unsafe { setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bytes, size) })?;
+    let remote = SockaddrIn {
+        family: AF_INET as u16,
+        port: addr.port().to_be_bytes(),
+        addr: addr.ip().octets(),
+        zero: [0; 8],
+    };
+    let size = size_of::<SockaddrIn>() as u32;
+    check(unsafe { connect(fd, &remote, size) })?;
+    let timeout = Some(Duration::from_secs(10));
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)?;
+    stream.set_nodelay(true)?;
+    Ok(stream)
+}
+
 pub fn try_connect(guest: &Guest) -> Result<Ws, u16> {
+    handshake(guest, tcp(guest.addr, Duration::from_secs(10)).unwrap())
+}
+
+pub fn connect(guest: &Guest) -> Ws {
+    try_connect(guest).expect("WebSocket handshake failed")
+}
+
+/// Connects with a receive buffer of `bytes`, which keeps the client's TCP window small.
+pub fn connect_with_receive_buffer(guest: &Guest, bytes: i32) -> Ws {
+    let stream = tcp_with_receive_buffer(guest.addr, bytes).unwrap();
+    handshake(guest, stream).expect("WebSocket handshake failed")
+}
+
+fn handshake(guest: &Guest, stream: TcpStream) -> Result<Ws, u16> {
     // Fixed challenge/response pairs verify the upgrade independently of the guest's hash code.
     const CHALLENGES: [(&str, &str); 2] = [
         ("dGhlIHNhbXBsZSBub25jZQ==", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
@@ -113,7 +171,7 @@ pub fn try_connect(guest: &Guest) -> Result<Ws, u16> {
     ];
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let (key, accept) = CHALLENGES[NEXT.fetch_add(1, Ordering::Relaxed) % CHALLENGES.len()];
-    let mut socket = BufReader::new(tcp(guest.addr, Duration::from_secs(10)).unwrap());
+    let mut socket = BufReader::new(stream);
     write!(socket.get_mut(), "GET / HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n", guest.addr).unwrap();
     let (status, headers) = response_head(&mut socket).unwrap();
     if status != 101 {
@@ -132,20 +190,8 @@ pub fn try_connect(guest: &Guest) -> Result<Ws, u16> {
     })
 }
 
-pub fn connect(guest: &Guest) -> Ws {
-    try_connect(guest).expect("WebSocket handshake failed")
-}
-
 pub fn send(ws: &mut Ws, text: &str) {
     ws.send_frame(1, true, text.as_bytes());
-}
-
-pub fn try_send(ws: &mut Ws, text: &str) -> io::Result<()> {
-    ws.try_send_frame(1, true, text.as_bytes())
-}
-
-pub fn try_ping(ws: &mut Ws, payload: &[u8]) -> io::Result<()> {
-    ws.try_send_frame(9, true, payload)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -238,6 +284,24 @@ pub fn subscribe(ws: &mut Ws, id: &str, filters: &[&str]) -> Vec<Event> {
             Reply::Eose(sub) if sub == id => return events,
             Reply::Event(sub, event) if sub == id => events.push(event),
             reply => panic!("expected event or EOSE for {id}, got {reply:?}"),
+        }
+    }
+}
+
+/// Reads relay messages up to the server's close frame and then the end of the stream. Returns
+/// the messages and the close code.
+pub fn receive_until_close(ws: &mut Ws) -> (Vec<Reply>, u16) {
+    let mut replies = Vec::new();
+    loop {
+        match ws.read_frame() {
+            (1, true, payload) => {
+                replies.push(Reply::parse(std::str::from_utf8(&payload).unwrap()))
+            }
+            (8, true, payload) => {
+                assert_eq!(ws.socket.read(&mut [0]).unwrap(), 0);
+                return (replies, u16::from_be_bytes([payload[0], payload[1]]));
+            }
+            (opcode, fin, _) => panic!("unexpected frame: opcode {opcode}, fin {fin}"),
         }
     }
 }

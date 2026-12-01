@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::crypto::{sha256, unhex, verify};
 use crate::json::{Parser, quote};
 
 pub fn quoted(text: &str) -> String {
@@ -103,9 +104,42 @@ pub fn event(name: &str) -> Event {
     Event::parse(raw(name))
 }
 
-pub fn all() -> impl Iterator<Item = Event> {
-    include_str!("data/events.tsv")
-        .lines()
-        .filter_map(|line| line.split_once('\t'))
-        .map(|(_, raw)| Event::parse(raw))
+/// Signs an event with secret key 1 and nonce 1. The public key and the nonce point are then
+/// both the generator, so the signature is its x coordinate and 1 + e mod n. That is insecure
+/// but valid BIP-340, and it lets tests make events of any size without a signing library.
+pub fn signed(kind: u16, created_at: i64, content: &str) -> Event {
+    const GENERATOR_X: &str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    const ORDER: (u128, u128) = (
+        0xfffffffffffffffffffffffffffffffe,
+        0xbaaedce6af48a03bbfd25e8cd0364141,
+    );
+    let content = quoted(content);
+    let canonical = format!("[0,\"{GENERATOR_X}\",{created_at},{kind},[],{content}]");
+    let id = sha256(canonical.as_bytes());
+    let tag = sha256(b"BIP0340/challenge");
+    let x: [u8; 32] = unhex(GENERATOR_X).unwrap();
+    let e = sha256(&[&tag[..], &tag, &x, &x, &id].concat());
+    let high = u128::from_be_bytes(e[..16].try_into().unwrap());
+    let low = u128::from_be_bytes(e[16..].try_into().unwrap());
+    let (low, carry) = low.overflowing_add(1);
+    let (high, overflow) = high.overflowing_add(u128::from(carry));
+    let (high, low) = if overflow || (high, low) >= ORDER {
+        let (low, borrow) = low.overflowing_sub(ORDER.1);
+        (high.wrapping_sub(ORDER.0 + u128::from(borrow)), low)
+    } else {
+        (high, low)
+    };
+    let s = [high.to_be_bytes(), low.to_be_bytes()].concat();
+    let sig: [u8; 64] = [&x[..], &s].concat().try_into().unwrap();
+    verify(&x, &id, &sig).unwrap();
+    let raw = format!(
+        r#"{{"id":"{}","pubkey":"{GENERATOR_X}","created_at":{created_at},"kind":{kind},"tags":[],"content":{content},"sig":"{}"}}"#,
+        hex(&id),
+        hex(&sig)
+    );
+    Event::parse(&raw)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

@@ -4,8 +4,7 @@ use alloc::vec::Vec;
 
 use crate::{connection::Connection, relay::Relay};
 
-// Abort a connection whose pending output has not moved for this long.
-const STALL_MS: u64 = 3000;
+const DRAIN_MS: u64 = 10_000;
 
 pub enum Input<'a> {
     Bytes(&'a [u8]),
@@ -26,36 +25,31 @@ pub trait Transport {
 struct Client<T> {
     peer: T,
     connection: Connection,
-    /// When pending output last moved, or None while nothing waits to be sent.
-    stalled_since: Option<u64>,
+    drain_deadline: Option<u64>,
 }
 
 impl<T: Transport> Client<T> {
-    /// Writes as much output as the peer takes and returns whether any went.
-    fn flush(&mut self, relay: &mut Relay) -> bool {
-        let mut moved = false;
+    fn flush(&mut self, relay: &mut Relay) {
         loop {
             let output = self.connection.output(relay);
             if output.is_empty() {
-                return moved;
+                return;
             }
             let n = self.peer.write(output);
             if n == 0 {
-                return moved;
+                return;
             }
             self.connection.consume(n);
-            moved = true;
         }
     }
 
     /// Returns the next application deadline, or None if the peer can be released.
     fn service(&mut self, relay: &mut Relay, now_ms: u64, unix_s: i64) -> Option<u64> {
         self.connection.handle_timeout(now_ms);
-        let mut moved = false;
         let mut received = false;
         let mut eof = false;
         loop {
-            moved |= self.flush(relay);
+            self.flush(relay);
             let waiting = !self.connection.output(relay).is_empty();
             match self.peer.input() {
                 Input::Reset => return None,
@@ -76,30 +70,19 @@ impl<T: Transport> Client<T> {
                 _ => break,
             }
         }
-        let finished = self.connection.is_closed() || eof;
-        let waiting = !self.connection.output(relay).is_empty();
-        if finished && !waiting && self.peer.close() {
-            return None;
-        }
-        // Output waiting in the connection, or behind a close that TCP has refused, must move.
-        if waiting || finished {
-            let since = match self.stalled_since {
-                Some(since) if !moved => since,
-                _ => now_ms,
-            };
-            if now_ms >= since + STALL_MS {
+        if self.connection.is_closed() || eof {
+            if self.connection.output(relay).is_empty() && self.peer.close() {
                 return None;
             }
-            self.stalled_since = Some(since);
-        } else {
-            self.stalled_since = None;
+            let deadline = *self.drain_deadline.get_or_insert(now_ms + DRAIN_MS);
+            return (now_ms < deadline).then_some(if received { now_ms } else { deadline });
         }
         if received {
             // Input may also have queued live events for clients already served this pass.
-            return Some(now_ms);
+            Some(now_ms)
+        } else {
+            self.connection.poll_timeout()
         }
-        let stall = self.stalled_since.map(|since| since + STALL_MS);
-        [self.connection.poll_timeout(), stall].into_iter().flatten().min()
     }
 }
 
@@ -120,7 +103,7 @@ impl<T: Transport> Net<T> {
         self.clients.push(Client {
             peer,
             connection: Connection::new(now_ms),
-            stalled_since: None,
+            drain_deadline: None,
         });
     }
 
@@ -217,10 +200,6 @@ mod tests {
                 allow_close: true,
             }
         }
-
-        fn read(&mut self, n: usize) -> Vec<u8> {
-            self.output.drain(..n.min(self.output.len())).collect()
-        }
     }
 
     impl Transport for Buffer {
@@ -264,13 +243,12 @@ mod tests {
     }
 
     #[test]
-    fn output_that_stops_moving_for_three_seconds_is_aborted() {
+    fn closed_connection_gets_ten_seconds_to_drain() {
         let mut net = replay();
-        // Reading restarts the clock.
-        net.clients[0].peer.read(1024);
-        assert_eq!(net.service(2_000, NOW), Some(5_000));
-        assert_eq!(net.service(4_999, NOW), Some(5_000));
-        net.service(5_000, NOW);
+        assert_eq!(net.service(60_000, NOW), Some(120_000));
+        assert_eq!(net.service(120_000, NOW), Some(130_000));
+        assert_eq!(net.service(129_999, NOW), Some(130_000));
+        net.service(130_000, NOW);
         assert!(net.clients.is_empty());
         assert!((0..MAX_SESSIONS).all(|_| net.relay.connect().is_some()));
     }
