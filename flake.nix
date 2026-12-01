@@ -58,8 +58,12 @@
       };
       limine = pkgs.limine.override { buildCDs = true; };
       # Limine boots the Multiboot kernel from a hybrid ISO under BIOS or UEFI, for VPS providers
-      # that start custom images from an ISO.
-      iso = pkgs.runCommand "nostros-live-iso" { nativeBuildInputs = [ pkgs.libisoburn ]; } ''
+      # that start custom images from an ISO. The menu has no timeout, so a kernel command line
+      # such as nostros.ipv6=... has to be built in.
+      isoWith = cmdline: pkgs.runCommand "nostros-live-iso" {
+        nativeBuildInputs = [ pkgs.libisoburn ];
+        inherit cmdline;
+      } ''
         mkdir -p image/boot "$out"
         cp ${kernel}/nostros_qemu-x86_64 image/boot/nostros
         cp ${limine}/share/limine/limine-{bios.sys,bios-cd.bin,uefi-cd.bin} image/boot/
@@ -69,11 +73,15 @@
             protocol: multiboot1
             path: boot():/boot/nostros
         EOF
+        if [ -n "$cmdline" ]; then
+          printf '    cmdline: %s\n' "$cmdline" >> image/boot/limine.conf
+        fi
         xorriso -as mkisofs -R -J -b boot/limine-bios-cd.bin \
           -no-emul-boot -boot-load-size 4 -boot-info-table \
           --efi-boot boot/limine-uefi-cd.bin -efi-boot-part --efi-boot-image \
           --protective-msdos-label -o "$out/nostros.iso" image
       '';
+      iso = isoWith "";
       # QEMU's user network forwards host ports to the guest over IPv4 only. With NET=passt, passt
       # carries the guest's traffic instead: it hands out an IPv4 lease, advertises fd00::/64 and
       # forwards the same port on 127.0.0.1 and on ::1, the latter to GUEST_IPV6. That defaults to
@@ -100,19 +108,22 @@
       runner = qemu "-kernel ${kernel}/nostros_qemu-x86_64";
       # Boot the ISO from a virtual CD-ROM and check the HTTP response.
       isoRunner = qemu "-boot order=d -cdrom ${iso}/nostros.iso";
-      isoHttp = name: port: vm: pkgs.runCommand name { nativeBuildInputs = [ pkgs.curl ]; } ''
-        export PORT=${port}
+      # host is the loopback address to reach the guest on, and env sets up the runner for it.
+      isoHttp = name: port: vm: host: env: pkgs.runCommand name { nativeBuildInputs = [ pkgs.curl ]; } ''
+        export PORT=${port} ${env}
         ${vm}/bin/run-nostros > serial.log 2>&1 &
         guest=$!
         trap 'kill "$guest" 2>/dev/null || true; wait "$guest" || true' EXIT
-        url="http://127.0.0.1:$PORT"
-        curl -fsS --retry 15 --retry-all-errors --retry-delay 1 --retry-max-time 30 \
+        url="http://${host}:$PORT"
+        curl -g -fsS --retry 15 --retry-all-errors --retry-delay 1 --retry-max-time 30 \
           --max-time 3 "$url/" -o body || { cat serial.log; exit 1; }
         printf 'Hello, world!\n' | cmp - body
-        test "$(curl -sS --max-time 3 -o /dev/null -w '%{http_code}' "$url/missing")" = 404
+        test "$(curl -g -sS --max-time 3 -o /dev/null -w '%{http_code}' "$url/missing")" = 404
         touch "$out"
       '';
     in {
+      # nix build --impure --expr '(builtins.getFlake (toString ./.)).lib.isoWith "nostros.ipv6=..."'
+      lib = { inherit isoWith; };
       packages.${system} = {
         default = kernel;
         inherit iso;
@@ -123,9 +134,14 @@
         meta.description = "Boot nostros in QEMU";
       };
       checks.${system} = {
-        iso-http = isoHttp "nostros-iso-http" "18081" isoRunner;
+        iso-http = isoHttp "nostros-iso-http" "18081" isoRunner "127.0.0.1" "";
+        # The kernel command line built into the ISO reaches the relay through Limine.
+        iso-ipv6-http = isoHttp "nostros-iso-ipv6-http" "18083"
+          (qemu "-boot order=d -cdrom ${isoWith "nostros.ipv6=fd00::1234/64,fe80::1"}/nostros.iso")
+          "[::1]" "NET=passt GUEST_IPV6=fd00::1234";
         iso-uefi-http = isoHttp "nostros-iso-uefi-http" "18082"
-          (qemu "-drive if=pflash,format=raw,readonly=on,file=${pkgs.OVMF.firmware} -boot order=d -cdrom ${iso}/nostros.iso");
+          (qemu "-drive if=pflash,format=raw,readonly=on,file=${pkgs.OVMF.firmware} -boot order=d -cdrom ${iso}/nostros.iso")
+          "127.0.0.1" "";
         http = pkgs.stdenv.mkDerivation {
           name = "nostros-relay-tests";
           src = self;
