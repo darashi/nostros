@@ -74,12 +74,28 @@
           --efi-boot boot/limine-uefi-cd.bin -efi-boot-part --efi-boot-image \
           --protective-msdos-label -o "$out/nostros.iso" image
       '';
+      # QEMU's user network forwards host ports to the guest over IPv4 only. With NET=passt, passt
+      # carries the guest's traffic instead: it hands out an IPv4 lease, advertises fd00::/64 and
+      # forwards the same port on 127.0.0.1 and on ::1, the latter to GUEST_IPV6. That defaults to
+      # the address the guest forms from the prefix and QEMU's default MAC address.
       qemu = bootArgs: pkgs.writeShellScriptBin "run-nostros" ''
+        port=''${PORT:-8080}
+        netdev="user,id=net0,hostfwd=tcp:127.0.0.1:$port-:80"
+        if [ "''${NET:-user}" = passt ]; then
+          socket=$(mktemp -d)/passt.sock
+          ${pkgs.passt}/bin/passt --one-off --foreground --quiet --socket "$socket" \
+            --address fd00::5054:ff:fe12:3456 --tcp-ports "127.0.0.1/$port:80" \
+            --tcp-ports "::1/$port:[''${GUEST_IPV6:-fd00::5054:ff:fe12:3456}]/80" &
+          until [ -S "$socket" ]; do
+            kill -0 $! 2>/dev/null || exit 1
+            sleep 0.05
+          done
+          netdev="stream,id=net0,server=off,addr.type=unix,addr.path=$socket"
+        fi
         exec ${pkgs.qemu_kvm}/bin/qemu-system-x86_64 \
           -display none -serial stdio -monitor none -no-reboot \
           -m 256M -cpu max -device virtio-net-pci,netdev=net0,disable-modern=on \
-          -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:''${PORT:-8080}-:80" \
-          ${bootArgs} "$@"
+          -netdev "$netdev" ${bootArgs} "$@"
       '';
       runner = qemu "-kernel ${kernel}/nostros_qemu-x86_64";
       # Boot the ISO from a virtual CD-ROM and check the HTTP response.

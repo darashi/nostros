@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::os::fd::FromRawFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -150,7 +150,16 @@ fn tcp_with_receive_buffer(addr: SocketAddr, bytes: i32) -> io::Result<TcpStream
 }
 
 pub fn try_connect(guest: &Guest) -> Result<Ws, u16> {
-    handshake(guest, tcp(guest.addr, Duration::from_secs(10)).unwrap())
+    handshake(
+        guest.addr,
+        tcp(guest.addr, Duration::from_secs(10)).unwrap(),
+    )
+}
+
+/// Connects to the relay at `addr`, such as a guest's IPv6 forward.
+pub fn connect_to(addr: SocketAddr) -> Ws {
+    let stream = tcp(addr, Duration::from_secs(10)).unwrap();
+    handshake(addr, stream).expect("WebSocket handshake failed")
 }
 
 pub fn connect(guest: &Guest) -> Ws {
@@ -160,10 +169,10 @@ pub fn connect(guest: &Guest) -> Ws {
 /// Connects with a receive buffer of `bytes`, which keeps the client's TCP window small.
 pub fn connect_with_receive_buffer(guest: &Guest, bytes: i32) -> Ws {
     let stream = tcp_with_receive_buffer(guest.addr, bytes).unwrap();
-    handshake(guest, stream).expect("WebSocket handshake failed")
+    handshake(guest.addr, stream).expect("WebSocket handshake failed")
 }
 
-fn handshake(guest: &Guest, stream: TcpStream) -> Result<Ws, u16> {
+fn handshake(addr: SocketAddr, stream: TcpStream) -> Result<Ws, u16> {
     // Fixed challenge/response pairs verify the upgrade independently of the guest's hash code.
     const CHALLENGES: [(&str, &str); 2] = [
         ("dGhlIHNhbXBsZSBub25jZQ==", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
@@ -172,7 +181,7 @@ fn handshake(guest: &Guest, stream: TcpStream) -> Result<Ws, u16> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let (key, accept) = CHALLENGES[NEXT.fetch_add(1, Ordering::Relaxed) % CHALLENGES.len()];
     let mut socket = BufReader::new(stream);
-    write!(socket.get_mut(), "GET / HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n", guest.addr).unwrap();
+    write!(socket.get_mut(), "GET / HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n", addr).unwrap();
     let (status, headers) = response_head(&mut socket).unwrap();
     if status != 101 {
         return Err(status);
@@ -344,6 +353,33 @@ pub fn request(
     socket.read_to_end(&mut body)?;
     Ok((status, body))
 }
+#[test]
+fn listener_accepts_overlapping_http_requests() {
+    // passt can accept the whole burst before the guest's HTTP header deadline.
+    let guest = Guest::boot_dual_stack(crate::AUTOCONFIGURED, "");
+    let mut clients: Vec<_> = [guest.addr, guest.addr6.unwrap()]
+        .into_iter()
+        .cycle()
+        .take(64)
+        .map(|addr| {
+            let mut client = tcp(addr, Duration::from_secs(10)).unwrap();
+            client.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+            client
+        })
+        .collect();
+    for client in &mut clients {
+        client.write_all(b"\r\n").unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+    }
+    for client in clients {
+        let mut response = BufReader::new(client);
+        assert_eq!(response_head(&mut response).unwrap().0, 200);
+        let mut body = String::new();
+        response.read_to_string(&mut body).unwrap();
+        assert_eq!(body, "Hello, world!\n");
+    }
+}
+
 #[test]
 fn transport() {
     let guest = Guest::boot();
