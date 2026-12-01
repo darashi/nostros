@@ -3,8 +3,10 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cmp::Ordering;
+use core::borrow::Borrow;
+use core::cmp::{Ordering, Reverse};
 use core::mem::size_of;
+use core::ops::Bound::{Excluded, Unbounded};
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use crate::json::quote;
@@ -19,6 +21,9 @@ const MAX_REPLIES: usize = 512;
 const MAX_REPLY_BYTES: usize = 2 * 1024 * 1024;
 const LIVE_RESERVE_REPLIES: usize = 32;
 const LIVE_RESERVE_BYTES: usize = 128 * 1024;
+// History replay fills the queue up to these marks, leaving the reserve to live traffic.
+const REPLAY_REPLIES: usize = MAX_REPLIES - LIVE_RESERVE_REPLIES;
+const REPLAY_BYTES: usize = MAX_REPLY_BYTES - LIVE_RESERVE_BYTES;
 const RECENT_EPHEMERAL_IDS: usize = 1024;
 
 // The reservation follows the event even after replacement, while a queued or
@@ -26,6 +31,8 @@ const RECENT_EPHEMERAL_IDS: usize = 1024;
 // conservatively for the same lifetime.
 struct Stored {
     event: Event,
+    // Admission order, which separates a subscription's history from its live events.
+    sequence: u64,
     payload_bytes: usize,
     charge: usize,
     budget: Arc<AtomicUsize>,
@@ -37,13 +44,59 @@ impl Drop for Stored {
     }
 }
 
+// Indexes walk events newest first; equal timestamps put the smaller ID first.
+trait Key {
+    fn key(&self) -> (Reverse<i64>, &str);
+}
+
+impl Key for Stored {
+    fn key(&self) -> (Reverse<i64>, &str) {
+        (Reverse(self.event.created_at), &self.event.id)
+    }
+}
+
+// A replay cursor names the last event sent by value, so it pins no payload and
+// survives that event's removal.
+struct Position {
+    created_at: i64,
+    id: String,
+}
+
+impl Key for Position {
+    fn key(&self) -> (Reverse<i64>, &str) {
+        (Reverse(self.created_at), &self.id)
+    }
+}
+
+impl Ord for dyn Key + '_ {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.key().cmp(&other.key())
+    }
+}
+
+impl PartialOrd for dyn Key + '_ {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for dyn Key + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for dyn Key + '_ {}
+
+impl<'a> Borrow<dyn Key + 'a> for Arc<Stored> {
+    fn borrow(&self) -> &(dyn Key + 'a) {
+        &**self
+    }
+}
+
 impl Ord for Stored {
     fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .event
-            .created_at
-            .cmp(&self.event.created_at)
-            .then_with(|| self.event.id.cmp(&other.event.id))
+        self.key().cmp(&other.key())
     }
 }
 
@@ -170,9 +223,12 @@ impl Store {
         }
     }
 
+    // The next `size` events of a replay, newest first. Each filter contributes
+    // its own newest matches up to its unspent limit; the walk skips events
+    // admitted after the request, which go out live instead.
     // Budget accounting is atomic, but an index key's (created_at, id) is immutable.
     #[allow(clippy::mutable_key_type)]
-    fn history(&self, filters: &[Filter], capacity: usize) -> Posting {
+    fn page(&self, filters: &[Filter], replay: &Replay, size: usize) -> Posting {
         fn keep_newest(rows: &mut Posting, row: &Arc<Stored>, limit: usize) {
             if rows.len() == limit && rows.last().is_some_and(|last| row >= last) {
                 return;
@@ -183,27 +239,40 @@ impl Store {
             }
         }
 
+        let start = match &replay.after {
+            Some(position) => Excluded(position as &dyn Key),
+            None => Unbounded,
+        };
+        let unsent = |row: &Arc<Stored>| {
+            replay
+                .after
+                .as_ref()
+                .is_none_or(|position| (**row).key() > position.key())
+        };
         let mut union = Posting::new();
-        for filter in filters {
-            let limit = capacity.min(filter.limit.unwrap_or(capacity));
+        for (filter, &remaining) in filters.iter().zip(&replay.remaining) {
+            let limit = remaining.min(size);
             if limit == 0 {
                 continue;
             }
+            let wanted = |row: &&Arc<Stored>| {
+                row.sequence < replay.admitted_before && filter.matches(&row.event)
+            };
             let mut matches = Posting::new();
             if let Some(ids) = &filter.ids {
                 for row in ids
                     .iter()
                     .filter_map(|id| self.ids.get(id).map(|entry| &entry.row))
+                    .filter(|row| unsent(row))
+                    .filter(wanted)
                 {
-                    if filter.matches(&row.event) {
-                        keep_newest(&mut matches, row, limit);
-                    }
+                    keep_newest(&mut matches, row, limit);
                 }
             } else {
                 for posting in self.candidates(filter) {
                     for row in posting
-                        .iter()
-                        .filter(|r| filter.matches(&r.event))
+                        .range::<dyn Key, _>((start, Unbounded))
+                        .filter(wanted)
                         .take(limit)
                     {
                         keep_newest(&mut matches, row, limit);
@@ -211,7 +280,7 @@ impl Store {
                 }
             }
             for row in matches {
-                keep_newest(&mut union, &row, capacity);
+                keep_newest(&mut union, &row, size);
             }
         }
         union
@@ -313,19 +382,69 @@ impl Reply {
     }
 }
 
+struct Subscription {
+    filters: Vec<Filter>,
+    // Memory charged against the connection's filter budget.
+    bytes: usize,
+    phase: Phase,
+}
+
+enum Phase {
+    // History still to send. Pages join the queue as it drains, and `EOSE`
+    // follows the last one.
+    Replaying(Replay),
+    // `EOSE` is queued; only events admitted since the request remain.
+    Live,
+}
+
+// A resumable walk over the history a request had when it arrived. Events
+// admitted later go out live, before or after `EOSE`, and never through the
+// walk, so each event reaches a subscription once.
+struct Replay {
+    // The last event queued; the walk resumes just past it.
+    after: Option<Position>,
+    // Each filter's unspent limit.
+    remaining: Vec<usize>,
+    admitted_before: u64,
+}
+
+impl Replay {
+    fn advance(&mut self, filters: &[Filter], row: &Stored) {
+        for (filter, remaining) in filters.iter().zip(&mut self.remaining) {
+            if *remaining > 0 && filter.matches(&row.event) {
+                *remaining -= 1;
+            }
+        }
+        match &mut self.after {
+            Some(position) => {
+                position.created_at = row.event.created_at;
+                position.id.clone_from(&row.event.id);
+            }
+            None => {
+                self.after = Some(Position {
+                    created_at: row.event.created_at,
+                    id: row.event.id.clone(),
+                });
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Session {
-    subscriptions: BTreeMap<Arc<str>, (Vec<Filter>, usize)>,
+    subscriptions: BTreeMap<Arc<str>, Subscription>,
     filter_bytes: usize,
     queue: VecDeque<Reply>,
     queued_bytes: usize,
+    // The replaying subscription served last, so the next refill starts after it.
+    rotation: Option<Arc<str>>,
     failed: bool,
 }
 
 impl Session {
     fn close(&mut self, id: &str) {
-        if let Some((_, bytes)) = self.subscriptions.remove(id) {
-            self.filter_bytes -= bytes;
+        if let Some(subscription) = self.subscriptions.remove(id) {
+            self.filter_bytes -= subscription.bytes;
         }
         self.queue.retain(|reply| {
             if reply.belongs_to_subscription(id) {
@@ -353,6 +472,78 @@ impl Session {
         self.queued_bytes += reply.bytes();
         self.queue.push_back(reply);
     }
+
+    // Queues history pages round-robin across replaying subscriptions, each
+    // taking an equal share of the messages and bytes left above the live
+    // reserve. Unless `eager`, this waits until the queue is half drained, so
+    // pages stay large.
+    fn refill(&mut self, store: &Store, eager: bool) {
+        if self.failed
+            || !eager
+                && (self.queue.len() * 2 > REPLAY_REPLIES || self.queued_bytes * 2 > REPLAY_BYTES)
+        {
+            return;
+        }
+        let mut order: Vec<Arc<str>> = self
+            .subscriptions
+            .iter()
+            .filter(|(_, s)| matches!(s.phase, Phase::Replaying(_)))
+            .map(|(sub, _)| sub.clone())
+            .collect();
+        if let Some(last) = &self.rotation {
+            let served = order.partition_point(|sub| sub <= last);
+            order.rotate_left(served);
+        }
+        let mut left = order.len();
+        for sub in order {
+            let room = REPLAY_REPLIES.saturating_sub(self.queue.len());
+            if room == 0 {
+                break;
+            }
+            let bytes = REPLAY_BYTES.saturating_sub(self.queued_bytes) / left;
+            self.replay(store, &sub, (room / left).max(1), bytes);
+            left -= 1;
+            self.rotation = Some(sub);
+        }
+    }
+
+    // Queues up to `size` more history events for `sub` within `bytes`, then
+    // `EOSE` once the walk is done. The first event may exceed `bytes` if the
+    // queue's room takes it, so every turn makes progress.
+    #[allow(clippy::mutable_key_type)]
+    fn replay(&mut self, store: &Store, sub: &Arc<str>, size: usize, bytes: usize) {
+        let Some(subscription) = self.subscriptions.get_mut(sub) else {
+            return;
+        };
+        let Phase::Replaying(replay) = &mut subscription.phase else {
+            return;
+        };
+        let page = store.page(&subscription.filters, replay, size);
+        let mut done = page.len() < size;
+        let mut spent = 0;
+        for row in page {
+            let reply = Reply(Message::Event(sub.clone(), row.clone()));
+            spent += reply.bytes();
+            if spent > bytes && spent > reply.bytes()
+                || self.queued_bytes + reply.bytes() > REPLAY_BYTES
+            {
+                done = false;
+                break;
+            }
+            replay.advance(&subscription.filters, &row);
+            self.queued_bytes += reply.bytes();
+            self.queue.push_back(reply);
+        }
+        let eose = Reply(Message::Eose(sub.clone()));
+        if (done || replay.remaining.iter().all(|&n| n == 0))
+            && self.queue.len() < REPLAY_REPLIES
+            && self.queued_bytes + eose.bytes() <= REPLAY_BYTES
+        {
+            self.queued_bytes += eose.bytes();
+            self.queue.push_back(eose);
+            subscription.phase = Phase::Live;
+        }
+    }
 }
 
 pub struct Relay {
@@ -362,6 +553,7 @@ pub struct Relay {
     ephemeral_order: VecDeque<Arc<str>>,
     sessions: BTreeMap<usize, Session>,
     next_session: usize,
+    admitted: u64,
 }
 
 impl Relay {
@@ -373,6 +565,7 @@ impl Relay {
             ephemeral_order: VecDeque::new(),
             sessions: BTreeMap::new(),
             next_session: 0,
+            admitted: 0,
         }
     }
 
@@ -395,6 +588,7 @@ impl Relay {
 
     pub fn next(&mut self, id: usize) -> Result<Option<Reply>, ()> {
         let session = self.sessions.get_mut(&id).filter(|s| !s.failed).ok_or(())?;
+        session.refill(&self.store, false);
         let next = session.queue.pop_front();
         if let Some(reply) = &next {
             session.queued_bytes -= reply.bytes();
@@ -427,7 +621,12 @@ impl Relay {
                 session.close(&sub);
                 let bytes = sub.capacity()
                     + filters.iter().map(Filter::memory_bytes).sum::<usize>()
-                    + (filters.capacity() - filters.len()) * size_of::<Filter>();
+                    + (filters.capacity() - filters.len()) * size_of::<Filter>()
+                    // The replay state: per-filter limits and a cursor with its event ID.
+                    + size_of::<Subscription>()
+                    + filters.len() * size_of::<usize>()
+                    + size_of::<Position>()
+                    + 64;
                 if session.subscriptions.len() >= MAX_SUBSCRIPTIONS
                     || session.filter_bytes + bytes > MAX_FILTER_BYTES
                 {
@@ -437,25 +636,24 @@ impl Relay {
                     ));
                     return;
                 }
-                let sub: Arc<str> = Arc::from(sub);
-                let eose_bytes = Reply(Message::Eose(sub.clone())).bytes();
-                let slots =
-                    MAX_REPLIES.saturating_sub(session.queue.len() + 1 + LIVE_RESERVE_REPLIES);
-                for row in self.store.history(&filters, slots) {
-                    let message = Message::Event(sub.clone(), row);
-                    let reply = Reply(message);
-                    if session.queued_bytes + reply.bytes() + eose_bytes
-                        > MAX_REPLY_BYTES - LIVE_RESERVE_BYTES
-                    {
-                        break;
-                    }
-                    session.enqueue(reply.0);
-                }
-                session.enqueue(Message::Eose(sub.clone()));
-                if !session.failed {
-                    session.filter_bytes += bytes;
-                    session.subscriptions.insert(sub, (filters, bytes));
-                }
+                let replay = Replay {
+                    after: None,
+                    remaining: filters
+                        .iter()
+                        .map(|f| f.limit.unwrap_or(usize::MAX))
+                        .collect(),
+                    admitted_before: self.admitted,
+                };
+                session.filter_bytes += bytes;
+                session.subscriptions.insert(
+                    Arc::from(sub),
+                    Subscription {
+                        filters,
+                        bytes,
+                        phase: Phase::Replaying(replay),
+                    },
+                );
+                session.refill(&self.store, true);
             }
             Command::Event(event) => {
                 let event_id = event.id.clone();
@@ -474,9 +672,7 @@ impl Relay {
                         let matching: Vec<_> = session
                             .subscriptions
                             .iter()
-                            .filter(|(_, (filters, _))| {
-                                filters.iter().any(|f| f.matches(&row.event))
-                            })
+                            .filter(|(_, s)| s.filters.iter().any(|f| f.matches(&row.event)))
                             .map(|(sub, _)| sub.clone())
                             .collect();
                         for sub in matching {
@@ -564,10 +760,12 @@ impl Relay {
         budget.fetch_add(charge, Relaxed);
         let row = Arc::new(Stored {
             event,
+            sequence: self.admitted,
             payload_bytes,
             charge,
             budget: budget.clone(),
         });
+        self.admitted += 1;
         if ephemeral {
             let id: Arc<str> = Arc::from(row.event.id.as_str());
             self.ephemeral_ids.insert(id.clone());
@@ -652,31 +850,287 @@ mod tests {
         assert_eq!(budget.load(Relaxed), current.charge);
     }
 
+    // Replies until the queue is empty, as (subscription, Some(created_at)) for
+    // events and (subscription, None) for EOSE.
+    fn drain(relay: &mut Relay, id: usize) -> Vec<(String, Option<i64>)> {
+        let mut replies = Vec::new();
+        while let Some(reply) = relay.next(id).unwrap() {
+            replies.push(match reply.0 {
+                Message::Event(sub, row) => (String::from(&*sub), Some(row.event.created_at)),
+                Message::Eose(sub) => (String::from(&*sub), None),
+                _ => panic!("unexpected {}", reply.to_json()),
+            });
+        }
+        replies
+    }
+
+    // What one subscription received: its events in order and whether EOSE came last.
+    fn received(replies: &[(String, Option<i64>)], sub: &str) -> (Vec<i64>, bool) {
+        let mine: Vec<_> = replies.iter().filter(|(s, _)| s == sub).collect();
+        let eose = mine.iter().filter(|(_, at)| at.is_none()).count();
+        let complete = eose == 1 && mine.last().is_some_and(|(_, at)| at.is_none());
+        (mine.iter().filter_map(|(_, at)| *at).collect(), complete)
+    }
+
+    fn newest_first(range: core::ops::RangeInclusive<usize>) -> Vec<i64> {
+        range.rev().map(|n| n as i64).collect()
+    }
+
+    fn kinds(kinds: &[u16], limit: Option<usize>) -> Filter {
+        Filter {
+            kinds: Some(kinds.to_vec()),
+            limit,
+            ..Filter::default()
+        }
+    }
+
+    // The budget holds exactly the stored events once no delivery pins any.
+    fn assert_nothing_pinned(relay: &Relay) {
+        let stored: usize = relay.store.ids.values().map(|e| e.row.charge).sum();
+        assert_eq!(relay.budget.as_ref().unwrap().load(Relaxed), stored);
+    }
+
     #[test]
-    fn bounded_replay_leaves_space_for_live_messages_after_eose() {
+    fn replay_pages_the_whole_history_and_leaves_room_for_live_events() {
         let mut relay = Relay::new();
-        for sequence in 1..=MAX_REPLIES {
+        let stored = MAX_REPLIES + 100;
+        for sequence in 1..=stored {
             relay.admit(event(sequence, 1)).unwrap();
         }
         let reader = relay.connect().unwrap();
         let writer = relay.connect().unwrap();
         relay.handle(reader, Command::Req("s".into(), vec![Filter::default()]));
-        relay.handle(writer, Command::Event(event(MAX_REPLIES + 1, 1)));
-        let history = MAX_REPLIES - LIVE_RESERVE_REPLIES - 1;
-        for sequence in (MAX_REPLIES - history + 1..=MAX_REPLIES).rev() {
-            let Message::Event(_, row) = relay.next(reader).unwrap().unwrap().0 else {
-                panic!()
-            };
-            assert_eq!(row.event.created_at, sequence as i64);
+        // Only one queue's worth of history is pinned at a time.
+        assert!(relay.sessions[&reader].queue.len() <= MAX_REPLIES - LIVE_RESERVE_REPLIES);
+        relay.handle(writer, Command::Event(event(stored + 1, 1)));
+        let replies = drain(&mut relay, reader);
+        let (events, complete) = received(&replies, "s");
+        assert!(complete);
+        // The live event joins the queue behind the first page, ahead of EOSE.
+        let mut expected = newest_first(1..=stored);
+        expected.insert(MAX_REPLIES - LIVE_RESERVE_REPLIES, (stored + 1) as i64);
+        assert_eq!(events, expected);
+        assert_nothing_pinned(&relay);
+    }
+
+    #[test]
+    fn back_to_back_requests_each_get_their_whole_history() {
+        let mut relay = Relay::new();
+        for sequence in 1..=600 {
+            relay
+                .admit(event(sequence, 1 + (sequence % 2) as u16))
+                .unwrap();
         }
-        assert!(matches!(
-            relay.next(reader).unwrap().unwrap().0,
-            Message::Eose(_)
-        ));
-        assert!(
-            matches!(relay.next(reader).unwrap().unwrap().0, Message::Event(_, row) if row.event.created_at == (MAX_REPLIES+1) as i64)
+        let reader = relay.connect().unwrap();
+        relay.handle(reader, Command::Req("odd".into(), vec![kinds(&[2], None)]));
+        relay.handle(
+            reader,
+            Command::Req("all".into(), vec![kinds(&[1, 2], Some(550))]),
         );
+        let replies = drain(&mut relay, reader);
+        let odd: Vec<_> = (1..=600).rev().filter(|n| n % 2 == 1).collect();
+        assert_eq!(received(&replies, "odd"), (odd, true));
+        assert_eq!(received(&replies, "all"), (newest_first(51..=600), true));
+    }
+
+    #[test]
+    fn request_behind_a_full_queue_still_gets_its_whole_history() {
+        let mut relay = Relay::new();
+        for sequence in 1..=1000 {
+            relay.admit(event(sequence, 1)).unwrap();
+        }
+        let reader = relay.connect().unwrap();
+        relay.handle(reader, Command::Req("big".into(), vec![Filter::default()]));
+        assert!(relay.next(reader).unwrap().is_some());
+        relay.handle(
+            reader,
+            Command::Req("late".into(), vec![kinds(&[1], Some(300))]),
+        );
+        let replies = drain(&mut relay, reader);
+        assert_eq!(received(&replies, "big"), (newest_first(1..=999), true));
+        assert_eq!(received(&replies, "late"), (newest_first(701..=1000), true));
+    }
+
+    #[test]
+    fn replaying_subscriptions_take_turns() {
+        let mut relay = Relay::new();
+        for sequence in 1..=2000 {
+            relay.admit(event(sequence, 1)).unwrap();
+        }
+        let reader = relay.connect().unwrap();
+        for sub in ["a", "b", "c"] {
+            relay.handle(reader, Command::Req(sub.into(), vec![Filter::default()]));
+        }
+        let replies = drain(&mut relay, reader);
+        let first = |sub: &str| replies.iter().position(|(s, _)| s == sub).unwrap();
+        let eose = |sub: &str| {
+            replies
+                .iter()
+                .position(|r| *r == (sub.into(), None))
+                .unwrap()
+        };
+        // "a" took the empty queue. From then on the three share each refill,
+        // so while all three replay, none gets more than one share ahead.
+        let page = MAX_REPLIES - LIVE_RESERVE_REPLIES;
+        assert!(first("b") <= page && first("c") <= page * 3 / 2);
+        let shared = &replies[first("c")..eose("a")];
+        let counts = ["a", "b", "c"].map(|sub| shared.iter().filter(|(s, _)| s == sub).count());
+        let spread = counts.iter().max().unwrap() - counts.iter().min().unwrap();
+        assert!(spread <= page / 2 / 3, "{counts:?}");
+        for sub in ["a", "b", "c"] {
+            assert_eq!(received(&replies, sub), (newest_first(1..=2000), true));
+        }
+    }
+
+    #[test]
+    fn large_events_are_shared_by_bytes() {
+        let mut relay = Relay::new();
+        let content = "x".repeat(32 * 1024);
+        for sequence in 1..=100 {
+            let mut row = event(sequence, 1);
+            row.content.clone_from(&content);
+            relay.admit(row).unwrap();
+        }
+        let reader = relay.connect().unwrap();
+        for sub in ["a", "b", "c"] {
+            relay.handle(reader, Command::Req(sub.into(), vec![Filter::default()]));
+        }
+        let live_only = Filter {
+            limit: Some(0),
+            ..Filter::default()
+        };
+        relay.handle(reader, Command::Req("z".into(), vec![live_only]));
+        let replies = drain(&mut relay, reader);
+        let position = |reply: (&str, Option<i64>)| {
+            replies
+                .iter()
+                .position(|(s, at)| (s.as_str(), *at) == reply)
+                .unwrap()
+        };
+        // Bytes, not messages, bound this queue. "a" filled it, and the live-only
+        // request still got its EOSE without waiting for that replay to drain.
+        let page = (MAX_REPLY_BYTES - LIVE_RESERVE_BYTES) / content.len();
+        assert!(position(("z", None)) <= page, "{}", position(("z", None)));
+        // While all three replay, each refill gives them equal bytes.
+        let start = position(("c", Some(100)));
+        let end = ["a", "b", "c"].map(|sub| position((sub, None)));
+        let shared = &replies[start..*end.iter().min().unwrap()];
+        let counts = ["a", "b", "c"].map(|sub| shared.iter().filter(|(s, _)| s == sub).count());
+        let spread = counts.iter().max().unwrap() - counts.iter().min().unwrap();
+        assert!(spread <= page / 2 / 3 + 1, "{counts:?}");
+        for sub in ["a", "b", "c"] {
+            assert_eq!(received(&replies, sub), (newest_first(1..=100), true));
+        }
+    }
+
+    #[test]
+    fn events_admitted_during_replay_go_out_live_exactly_once() {
+        let mut relay = Relay::new();
+        // Every 30th event is kind 1, the rest kind 2.
+        let kind = |n: usize| if n.is_multiple_of(30) { 1 } else { 2 };
+        for sequence in 1..=600 {
+            relay.admit(event(sequence, kind(sequence))).unwrap();
+        }
+        let reader = relay.connect().unwrap();
+        let writer = relay.connect().unwrap();
+        // The first page spends the kind 1 limit of "spent" while its kind 2
+        // filter, and all of "all", remain to replay.
+        let spent = vec![kinds(&[1], Some(10)), kinds(&[2], None)];
+        relay.handle(reader, Command::Req("spent".into(), spent));
+        relay.handle(reader, Command::Req("all".into(), vec![Filter::default()]));
+        assert!(relay.next(reader).unwrap().is_some());
+        // A backdated event lands in the part neither walk has reached, beside
+        // a current one and an ephemeral one.
+        for live in [event(0, 1), event(1000, 1), event(1001, 20001)] {
+            relay.handle(writer, Command::Event(live));
+        }
+        let mut replies = vec![(String::from("spent"), Some(600))];
+        replies.extend(drain(&mut relay, reader));
+
+        let (all, complete) = received(&replies, "all");
+        assert!(complete);
+        let mut history: Vec<_> = all
+            .iter()
+            .copied()
+            .filter(|&n| (1..=600).contains(&n))
+            .collect();
+        assert_eq!(history, newest_first(1..=600));
+        for live in [0, 1000, 1001] {
+            assert_eq!(all.iter().filter(|&&n| n == live).count(), 1, "{live}");
+        }
+        assert_eq!(all.len(), 603);
+
+        let (spent, complete) = received(&replies, "spent");
+        assert!(complete);
+        history = spent
+            .iter()
+            .copied()
+            .filter(|&n| (1..=600).contains(&n))
+            .collect();
+        let kind_one = (1..=600usize).rev().filter(|&n| kind(n) == 1).take(10);
+        let mut expected: Vec<_> = kind_one
+            .chain((1..=600).filter(|&n| kind(n) == 2))
+            .collect();
+        expected.sort_unstable_by(|a, b| b.cmp(a));
+        assert_eq!(
+            history,
+            expected.iter().map(|&n| n as i64).collect::<Vec<_>>()
+        );
+        for live in [0, 1000] {
+            assert_eq!(spent.iter().filter(|&&n| n == live).count(), 1, "{live}");
+        }
+        assert_eq!(spent.len(), expected.len() + 2);
+    }
+
+    #[test]
+    fn close_during_replay_stops_it_and_frees_its_state() {
+        let mut relay = Relay::new();
+        for sequence in 1..=1000 {
+            relay.admit(event(sequence, 1)).unwrap();
+        }
+        let reader = relay.connect().unwrap();
+        relay.handle(reader, Command::Req("s".into(), vec![Filter::default()]));
+        assert!(relay.next(reader).unwrap().is_some());
+        relay.handle(reader, Command::Close("s".into()));
         assert!(relay.next(reader).unwrap().is_none());
+        let session = &relay.sessions[&reader];
+        assert!(session.subscriptions.is_empty());
+        assert_eq!((session.queued_bytes, session.filter_bytes), (0, 0));
+        assert_nothing_pinned(&relay);
+        // Reusing the ID starts a fresh replay.
+        relay.handle(reader, Command::Req("s".into(), vec![Filter::default()]));
+        let replies = drain(&mut relay, reader);
+        assert_eq!(received(&replies, "s"), (newest_first(1..=1000), true));
+    }
+
+    #[test]
+    fn replacement_during_replay_sends_each_version_at_most_once() {
+        let mut relay = Relay::new();
+        let replaceable = |sequence: usize, author: usize| {
+            let mut row = event(sequence, 10002);
+            row.pubkey = format!("{author:064x}");
+            row
+        };
+        for sequence in 1..=1000 {
+            relay.admit(replaceable(sequence, sequence)).unwrap();
+        }
+        let reader = relay.connect().unwrap();
+        let writer = relay.connect().unwrap();
+        relay.handle(reader, Command::Req("s".into(), vec![Filter::default()]));
+        // Replace one event already queued and one the walk has not reached.
+        relay.handle(writer, Command::Event(replaceable(2000, 990)));
+        relay.handle(writer, Command::Event(replaceable(2001, 5)));
+        let replies = drain(&mut relay, reader);
+        let (events, complete) = received(&replies, "s");
+        assert!(complete);
+        let mut expected: Vec<_> = newest_first(1..=1000)
+            .into_iter()
+            .filter(|&n| n != 5)
+            .collect();
+        expected.insert(MAX_REPLIES - LIVE_RESERVE_REPLIES, 2000);
+        expected.insert(MAX_REPLIES - LIVE_RESERVE_REPLIES + 1, 2001);
+        assert_eq!(events, expected);
+        assert_nothing_pinned(&relay);
     }
 
     #[test]
