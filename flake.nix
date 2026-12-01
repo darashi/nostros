@@ -11,13 +11,9 @@
       url = "github:unikraft/unikraft/RELEASE-0.21.0";
       flake = false;
     };
-    lwip-port = {
-      url = "github:unikraft/lib-lwip/RELEASE-0.21.0";
-      flake = false;
-    };
   };
 
-  outputs = { self, nixpkgs, rust-overlay, unikraft, lwip-port }:
+  outputs = { self, nixpkgs, rust-overlay, unikraft }:
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; overlays = [ rust-overlay.overlays.default ]; };
@@ -25,10 +21,10 @@
         targets = [ "x86_64-unknown-none" ];
         extensions = [ "rustfmt" "clippy" ];
       };
-      lwipRev = "bef26c44236a078d4352e76392ef16f019bea501";
+      # Upstream lwIP 2.2.1 (STABLE-2_2_1_RELEASE).
       lwipArchive = pkgs.fetchurl {
-        url = "https://codeload.github.com/unikraft/fork-lwip/zip/${lwipRev}";
-        hash = "sha256-Dn3ozYHSkZS261h5aNEbnTD3TwIwNR5jpBeKcs0wfKw=";
+        url = "https://codeload.github.com/lwip-tcpip/lwip/tar.gz/77dcd25a72509eb83f72b033d219b1d40cd8eb95";
+        hash = "sha256-haCevmjCYNSHboACIFiOWgtiQmbJlMwl2peCEMKBPxQ=";
       };
       kernel = pkgs.stdenv.mkDerivation {
         pname = "nostros";
@@ -43,15 +39,13 @@
         # Unikraft has already stripped and wrapped the kernel for Multiboot.
         dontFixup = true;
         postPatch = ''
+          mkdir lwip
+          tar -xzf ${lwipArchive} -C lwip --strip-components=1
           patchShebangs support
         '';
         buildPhase = ''
           runHook preBuild
-          # Supply the archive locally so the port applies its patches offline.
-          mkdir -p build/liblwip
-          ln -s ${lwipArchive} build/liblwip/UNIKRAFT-2_1_x.zip
-          flags=(A=${self} L=${lwip-port} N=nostros "O=$PWD/build" "C=$PWD/.config"
-                 LIBLWIP_ZIPNAME=fork-lwip-${lwipRev})
+          flags=(A=${self} N=nostros "O=$PWD/build" "C=$PWD/.config" "LWIPDIR=$PWD/lwip/src")
           cargo test --manifest-path ${self}/Cargo.toml --frozen --release --lib --target-dir "$PWD/host-tests"
           make "''${flags[@]}" UK_DEFCONFIG=${./defconfig} defconfig
           make -j"$NIX_BUILD_CORES" "''${flags[@]}" all

@@ -6,3 +6,4 @@ config APPNOSTROS
 	select LIBUKPM
 	select LIBUKLOCK
 	select LIBUKLOCK_SEMAPHORE
+	select LIBUKNETDEV

@@ -1,31 +1,31 @@
-use crate::{
-    connection::Connection,
-    relay::{self, Relay},
-    sync::Mutex,
-};
+//! Unikraft entry point and the Rust side of the single-threaded lwIP raw TCP adapter.
+
 use core::ffi::{c_char, c_int, c_void};
+use core::fmt::Write;
+use core::net::Ipv4Addr;
 use core::panic::PanicInfo;
-use core::ptr;
+use core::{ptr, slice};
+
+use crate::net::{Input, Net, Transport};
 
 unsafe extern "C" {
-    fn http_listen(port: u16, max_clients: u32) -> c_int;
-    fn http_set_read_timeout(fd: c_int, ms: u32) -> c_int;
-    fn http_set_write_timeout(fd: c_int, ms: u32) -> c_int;
-    fn http_start_client(fd: c_int);
-    fn lwip_accept(fd: c_int, address: *mut c_void, len: *mut u32) -> c_int;
-    fn http_recv(fd: c_int, buf: *mut u8, len: usize, nonblocking: c_int) -> isize;
-    fn lwip_send(fd: c_int, buf: *const u8, len: usize, flags: c_int) -> isize;
+    fn net_start() -> c_int;
+    fn net_step(context: *mut c_void) -> u32;
+    fn net_peek(peer: *mut c_void, data: *mut *const u8) -> isize;
+    fn net_consume(peer: *mut c_void, n: usize);
+    fn net_write(peer: *mut c_void, bytes: *const u8, n: usize) -> usize;
+    fn net_close(peer: *mut c_void) -> c_int;
+    fn net_abort(peer: *mut c_void);
+    fn netif_wait(timeout_ns: u64);
     fn uk_console_out(buf: *const c_char, len: usize) -> isize;
     fn uk_pm_syscrash() -> !;
     fn ukplat_monotonic_clock() -> u64;
     fn ukplat_wall_clock() -> u64;
-    fn uk_sched_thread_sleep(nanoseconds: u64);
-    fn http_yield();
 }
 
-fn monotonic_ms() -> u64 {
-    // SAFETY: Unikraft initializes its monotonic nanosecond clock before starting the listener.
-    unsafe { ukplat_monotonic_clock() / 1_000_000 }
+fn monotonic_ns() -> u64 {
+    // SAFETY: Unikraft initializes its monotonic clock before main.
+    unsafe { ukplat_monotonic_clock() }
 }
 
 fn unix_seconds() -> i64 {
@@ -33,91 +33,81 @@ fn unix_seconds() -> i64 {
     unsafe { (ukplat_wall_clock() / 1_000_000_000) as i64 }
 }
 
-// Connection state stays in each worker. Only relay state is shared across workers.
-static RELAY: Mutex<Relay> = Mutex::new(Relay::new());
-const POLL_MS: u32 = 50;
-
-struct Socket(c_int);
-
-#[derive(Debug)]
-enum SocketError {
-    Timeout,
-    Disconnected,
-}
-
-impl Socket {
-    fn read(&mut self, buf: &mut [u8], nonblocking: bool) -> Result<usize, SocketError> {
-        // SAFETY: lwIP writes at most buf.len() bytes during this call.
-        let count = unsafe { http_recv(self.0, buf.as_mut_ptr(), buf.len(), nonblocking.into()) };
-        if count == -2 {
-            return Err(SocketError::Timeout);
-        }
-        usize::try_from(count).map_err(|_| SocketError::Disconnected)
-    }
-
-    fn write_all(&mut self, mut buf: &[u8]) -> Result<(), SocketError> {
-        let deadline = monotonic_ms() + 3000;
-        while !buf.is_empty() {
-            let remaining = deadline.saturating_sub(monotonic_ms());
-            if remaining == 0 {
-                return Err(SocketError::Timeout);
-            }
-            // Bound each blocking send by the time left, so the whole write stays within 3 s.
-            // SAFETY: The worker owns this open socket.
-            if unsafe { http_set_write_timeout(self.0, remaining as u32) } < 0 {
-                return Err(SocketError::Disconnected);
-            }
-            // SAFETY: lwIP reads at most buf.len() bytes during this call.
-            let count = unsafe { lwip_send(self.0, buf.as_ptr(), buf.len(), 0) };
-            if count <= 0 {
-                return Err(SocketError::Disconnected);
-            }
-            buf = &buf[count as usize..];
-        }
-        Ok(())
-    }
-}
-
-fn serve(socket: &mut Socket, connection: &mut Connection) -> Result<(), SocketError> {
-    // Short reads let the worker notice deadlines and live deliveries.
-    // SAFETY: The worker owns this socket.
-    if unsafe { http_set_read_timeout(socket.0, POLL_MS) } < 0 {
-        return Err(SocketError::Disconnected);
-    }
-    let mut input = [0; 2048];
-    let mut unread = &[][..];
-    loop {
-        connection.handle_timeout(monotonic_ms());
-        let output = connection.output(&mut RELAY.lock());
-        let sent = output.len();
-        socket.write_all(output)?;
-        connection.consume(sent);
-        if connection.is_closed() {
-            return Ok(());
-        }
-        // At most one socket read per turn lets deliveries interleave with partial input.
-        if unread.is_empty() {
-            let pending = !connection.output(&mut RELAY.lock()).is_empty();
-            let len = match socket.read(&mut input, pending) {
-                Ok(0) => return Ok(()),
-                Ok(len) => len,
-                Err(SocketError::Timeout) => 0,
-                Err(error) => return Err(error),
-            };
-            unread = &input[..len];
-        }
-        let used = connection.receive(&mut RELAY.lock(), unread, monotonic_ms(), unix_seconds());
-        unread = &unread[used..];
-        // SAFETY: This is a worker on Unikraft's cooperative scheduler.
-        unsafe { http_yield() };
-    }
-}
-
+/// Supplies LWIP_RAND for TCP sequence numbers, ports and DHCP transaction IDs.
 #[unsafe(no_mangle)]
-extern "C" fn http_serve(fd: c_int) {
-    let mut connection = Connection::new(monotonic_ms());
-    let _ = serve(&mut Socket(fd), &mut connection);
-    connection.release(&mut RELAY.lock());
+extern "C" fn nostros_random() -> u32 {
+    use core::arch::x86_64::{__cpuid, _rdrand64_step, _rdtsc};
+
+    #[target_feature(enable = "rdrand")]
+    fn rdrand() -> Option<u64> {
+        let mut value = 0;
+        // RDRAND can fail transiently while the hardware reseeds.
+        (0..10).find_map(|_| (_rdrand64_step(&mut value) == 1).then_some(value))
+    }
+
+    // CPUID leaf 1 reports RDRAND in bit 30 of ECX.
+    let hardware = if __cpuid(1).ecx & (1 << 30) != 0 {
+        // SAFETY: The CPU supports RDRAND.
+        unsafe { rdrand() }
+    } else {
+        None
+    };
+    // SAFETY: RDTSC is available on every x86_64 CPU.
+    let tsc = unsafe { _rdtsc() };
+    let seed = hardware.unwrap_or(0) ^ tsc.rotate_left(32) ^ monotonic_ns() ^ unix_seconds() as u64;
+    (seed ^ (seed >> 32)) as u32
+}
+
+/// C keeps this handle valid even after a reset, until we close or abort it.
+struct Peer(*mut c_void);
+
+impl Transport for Peer {
+    fn input(&mut self) -> Input<'_> {
+        let mut data = ptr::null();
+        // SAFETY: self owns the peer. A positive length borrows its first pbuf until consume.
+        match unsafe { net_peek(self.0, &mut data) } {
+            n if n > 0 => Input::Bytes(unsafe { slice::from_raw_parts(data, n as usize) }),
+            0 => Input::Pending,
+            -1 => Input::Eof,
+            _ => Input::Reset,
+        }
+    }
+
+    fn consume(&mut self, used: usize) {
+        // SAFETY: used is at most the length of the preceding input slice.
+        unsafe { net_consume(self.0, used) };
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> usize {
+        // SAFETY: lwIP copies the accepted bytes before returning.
+        unsafe { net_write(self.0, bytes.as_ptr(), bytes.len()) }
+    }
+
+    fn close(&mut self) -> bool {
+        // SAFETY: a successful close consumes the handle; otherwise the peer remains ours.
+        if unsafe { net_close(self.0) } == 0 {
+            return false;
+        }
+        self.0 = ptr::null_mut();
+        true
+    }
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: the handle has not been consumed by close.
+            unsafe { net_abort(self.0) };
+        }
+    }
+}
+
+/// lwIP delivers established connections here while net_step holds its exclusive context.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn relay_accepted(context: *mut c_void, peer: *mut c_void) {
+    // SAFETY: main passes its Net to net_step for the duration of this synchronous callback.
+    let net = unsafe { &mut *context.cast::<Net<Peer>>() };
+    net.accept(Peer(peer), monotonic_ns() / 1_000_000);
 }
 
 fn log(message: &[u8]) {
@@ -125,40 +115,62 @@ fn log(message: &[u8]) {
     unsafe { uk_console_out(message.as_ptr().cast(), message.len()) };
 }
 
+struct Console;
+
+impl Write for Console {
+    fn write_str(&mut self, message: &str) -> core::fmt::Result {
+        log(message.as_bytes());
+        Ok(())
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn relay_address(family: u8, bytes: *const u8, prefix: u8, added: c_int) {
+    if family != 4 {
+        return;
+    }
+    // SAFETY: lwIP provides the four network-order bytes of an IPv4 address.
+    let address = Ipv4Addr::from(unsafe { *bytes.cast::<[u8; 4]>() });
+    let _ = if added != 0 {
+        writeln!(Console, "Listening on {address}/{prefix}, port 80\r")
+    } else {
+        writeln!(Console, "Lost the DHCP lease\r")
+    };
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn main(_argc: c_int, _argv: *mut *mut c_char) -> c_int {
-    // SAFETY: Unikraft initializes lwIP before calling main.
-    let listener = unsafe { http_listen(80, relay::MAX_SESSIONS as u32 + 4) };
-    if listener < 0 {
-        log(b"Failed to listen on port 80\r\n");
+    // SAFETY: main runs once, before anything else touches the device.
+    let status = unsafe { net_start() };
+    if status < 0 {
+        let _ = writeln!(Console, "Failed to start the network ({status})\r");
         return 1;
     }
-    log(b"Listening on port 80\r\n");
+    let mut net = Net::<Peer>::new();
+    log(b"Waiting for a DHCP lease\r\n");
     loop {
-        // SAFETY: The listener is open. Null address arguments discard peer details.
-        let client = unsafe { lwip_accept(listener, ptr::null_mut(), ptr::null_mut()) };
-        if client < 0 {
-            log(b"Failed to accept connection\r\n");
-            // SAFETY: Sleep this listener thread while existing workers release resources.
-            unsafe { uk_sched_thread_sleep(1_000_000_000) };
-            continue;
+        // SAFETY: callbacks only borrow net inside this call on the main thread.
+        let delay_ms = unsafe { net_step((&raw mut net).cast()) };
+        let now_ns = monotonic_ns();
+        let stack_deadline =
+            (delay_ms != u32::MAX).then(|| now_ns.saturating_add(u64::from(delay_ms) * 1_000_000));
+        let app_deadline = net
+            .service(now_ns / 1_000_000, unix_seconds())
+            .map(|ms| ms.saturating_mul(1_000_000));
+        let timeout = stack_deadline
+            .into_iter()
+            .chain(app_deadline)
+            .min()
+            .map_or(u64::MAX, |at| at.saturating_sub(monotonic_ns()));
+        if timeout > 0 {
+            // SAFETY: only the main thread waits on this device.
+            unsafe { netif_wait(timeout) };
         }
-        // SAFETY: Transfer ownership of this accepted socket to its worker.
-        unsafe { http_start_client(client) };
     }
 }
 
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
-    use core::fmt::Write;
-
-    struct Console;
-    impl Write for Console {
-        fn write_str(&mut self, message: &str) -> core::fmt::Result {
-            log(message.as_bytes());
-            Ok(())
-        }
-    }
     if let Some(location) = info.location() {
         let _ = writeln!(Console, "Relay panic at {location}");
     }

@@ -1,7 +1,9 @@
 $(eval $(call addlib,appnostros))
-APPNOSTROS_SRCS-y += $(APP_BASE)/src/listener.c
-# Bound socket reads and writes in lwIP and its callers.
-CFLAGS-y += -DLWIP_SO_RCVTIMEO=1 -DLWIP_SO_SNDTIMEO=1
+APPNOSTROS_CINCLUDES-y += -I$(APP_BASE)/src -I$(LWIPDIR)/include
+APPNOSTROS_SRCS-y += $(APP_BASE)/src/netif.c|virtio
+APPNOSTROS_SRCS-y += $(APP_BASE)/src/lwip.c
+include $(LWIPDIR)/Filelists.mk
+APPNOSTROS_SRCS-y += $(COREFILES) $(CORE4FILES) $(LWIPDIR)/netif/ethernet.c
 
 RUST_TARGET := x86_64-unknown-none
 CARGO_OUT := $(BUILD_DIR)/cargo

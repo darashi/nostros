@@ -1,0 +1,31 @@
+#ifndef NOSTROS_LWIPOPTS_H
+#define NOSTROS_LWIPOPTS_H
+
+/* The relay thread drives packet input, TCP callbacks and protocol timers. */
+#define NO_SYS                     1
+#define SYS_LIGHTWEIGHT_PROT       0
+#define LWIP_NETCONN               0
+#define LWIP_SOCKET                0
+#define LWIP_STATS                 0
+#define LWIP_HOOK_TCP_ISN(local, lport, remote, rport) nostros_random()
+
+#define LWIP_DHCP                  1
+#define LWIP_NETIF_EXT_STATUS_CALLBACK 1
+
+/* Packet data comes from the Unikraft heap on demand. Protocol state and
+ * segment descriptors have bounded pools shared by the connections. */
+#define MEM_LIBC_MALLOC            1
+#define MEM_ALIGNMENT              8
+#define TCP_MSS                    1460
+#define TCP_WND                    (16 * 1024)
+#define TCP_SND_BUF                65535
+#define MEMP_NUM_TCP_PCB_LISTEN    1
+#define MEMP_NUM_TCP_PCB           64
+#define MEMP_NUM_TCP_SEG           (MEMP_NUM_TCP_PCB * ((TCP_SND_BUF + TCP_MSS - 1) / TCP_MSS))
+
+/* The virtio device negotiates partial checksums for incoming frames. */
+#define CHECKSUM_CHECK_IP          0
+#define CHECKSUM_CHECK_TCP         0
+#define CHECKSUM_CHECK_UDP         0
+
+#endif

@@ -6,6 +6,7 @@ mod connection;
 mod crypto;
 mod heap;
 mod json;
+mod net;
 mod protocol;
 mod relay;
 #[cfg(not(test))]

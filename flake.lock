@@ -1,22 +1,5 @@
 {
   "nodes": {
-    "lwip-port": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1776216317,
-        "narHash": "sha256-bOjhqGXDJqCyTbmpo/f4QYw2mpSJfX1+qTKnA9og9h4=",
-        "owner": "unikraft",
-        "repo": "lib-lwip",
-        "rev": "ec55ae17618feeb57c8c10109bcf5c42723e8e95",
-        "type": "github"
-      },
-      "original": {
-        "owner": "unikraft",
-        "ref": "RELEASE-0.21.0",
-        "repo": "lib-lwip",
-        "type": "github"
-      }
-    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1796009367,
@@ -35,7 +18,6 @@
     },
     "root": {
       "inputs": {
-        "lwip-port": "lwip-port",
         "nixpkgs": "nixpkgs",
         "rust-overlay": "rust-overlay",
         "unikraft": "unikraft"

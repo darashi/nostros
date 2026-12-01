@@ -1,0 +1,270 @@
+/*
+ * lwIP raw API for the single-threaded relay. The accept callback gives Rust
+ * ownership of a peer. Only net_step invokes the TCP callbacks. No callback
+ * keeps a reference to the Rust event loop between turns.
+ */
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#include <uk/plat/time.h>
+
+#include "device.h"
+#include "lwip/dhcp.h"
+#include "lwip/etharp.h"
+#include "lwip/init.h"
+#include "lwip/mem.h"
+#include "lwip/tcp.h"
+#include "lwip/timeouts.h"
+#include "netif/ethernet.h"
+
+extern void relay_accepted(void *context, void *peer);
+extern void relay_address(uint8_t family, const uint8_t *addr, uint8_t prefix, int added);
+
+static struct netif iface;
+static netif_ext_callback_t address_callback;
+static void *current_relay;
+
+struct peer {
+	struct tcp_pcb *pcb;
+	struct pbuf *input;
+	int eof;
+	/* While data is outstanding, time the peer's last response, including
+	 * ACKs for zero-window probes from a slow but reachable reader. */
+	u32_t activity_tick;
+	u32_t active_at;
+};
+
+u32_t sys_now(void)
+{
+	return (u32_t)(ukplat_monotonic_clock() / 1000000);
+}
+
+static err_t interface_init(struct netif *netif)
+{
+	netif->name[0] = 'e';
+	netif->name[1] = 'n';
+	netif->mtu = 1500;
+	netif->hwaddr_len = ETH_HWADDR_LEN;
+	memcpy(netif->hwaddr, netif->state, ETH_HWADDR_LEN);
+	netif->state = NULL;
+	netif->flags = NETIF_FLAG_BROADCAST | NETIF_FLAG_ETHARP | NETIF_FLAG_ETHERNET;
+	netif->output = etharp_output;
+	netif->linkoutput = device_output;
+	return ERR_OK;
+}
+
+static void address_changed(struct netif *netif, netif_nsc_reason_t reason,
+			    const netif_ext_callback_args_t *args)
+{
+	LWIP_UNUSED_ARG(args);
+	if (reason & (LWIP_NSC_IPV4_ADDRESS_CHANGED | LWIP_NSC_IPV4_NETMASK_CHANGED)) {
+		const ip4_addr_t *ip = netif_ip4_addr(netif);
+		u32_t mask = lwip_ntohl(netif_ip4_netmask(netif)->addr);
+		uint8_t prefix = 0;
+		while (mask) {
+			prefix++;
+			mask <<= 1;
+		}
+		relay_address(4, (const uint8_t *)&ip->addr, prefix, !ip4_addr_isany(ip));
+	}
+}
+
+static void peer_error(void *arg, err_t err)
+{
+	struct peer *p = arg;
+	LWIP_UNUSED_ARG(err);
+	/* lwIP has already freed the PCB. Rust will release the peer. */
+	p->pcb = NULL;
+}
+
+static err_t peer_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *data, err_t err)
+{
+	struct peer *p = arg;
+	LWIP_UNUSED_ARG(pcb);
+	if (err != ERR_OK)
+		return err;
+	if (!data)
+		p->eof = 1;
+	else if (p->input)
+		pbuf_cat(p->input, data);
+	else
+		p->input = data;
+	/* tcp_recved is deferred until Rust actually consumes the bytes. The
+	 * advertised TCP receive window therefore bounds this entire chain. */
+	return ERR_OK;
+}
+
+static err_t peer_poll(void *arg, struct tcp_pcb *pcb)
+{
+	struct peer *p = arg;
+	if (p->activity_tick != pcb->tmr) {
+		p->activity_tick = pcb->tmr;
+		p->active_at = sys_now();
+	}
+	if (tcp_sndbuf(pcb) < TCP_SND_BUF && sys_now() - p->active_at >= 60000) {
+		tcp_abort(pcb);
+		return ERR_ABRT;
+	}
+	return ERR_OK;
+}
+
+static err_t accepted(void *arg, struct tcp_pcb *pcb, err_t err)
+{
+	struct peer *p;
+	LWIP_UNUSED_ARG(arg);
+	if (err != ERR_OK)
+		return err;
+	p = mem_calloc(1, sizeof(*p));
+	if (!p)
+		return ERR_MEM;
+	p->pcb = pcb;
+	tcp_arg(pcb, p);
+	tcp_err(pcb, peer_error);
+	tcp_recv(pcb, peer_recv);
+	tcp_poll(pcb, peer_poll, 2);
+	tcp_nagle_disable(pcb);
+	relay_accepted(current_relay, p);
+	return ERR_OK;
+}
+
+int net_start(void)
+{
+	struct tcp_pcb *pcb, *listener;
+	uint8_t mac[ETH_HWADDR_LEN];
+	int rc = device_init(mac);
+	if (rc < 0)
+		return rc;
+
+	lwip_init();
+	if (!netif_add_noaddr(&iface, mac, interface_init, ethernet_input))
+		return -8;
+	netif_set_default(&iface);
+	netif_add_ext_callback(&address_callback, address_changed);
+	netif_set_up(&iface);
+	netif_set_link_up(&iface);
+
+	pcb = tcp_new();
+	if (!pcb)
+		return -10;
+	if (tcp_bind(pcb, IP_ADDR_ANY, 80) != ERR_OK ||
+	    !(listener = tcp_listen_with_backlog(pcb, MEMP_NUM_TCP_PCB))) {
+		tcp_abort(pcb);
+		return -11;
+	}
+	tcp_accept(listener, accepted);
+	return dhcp_start(&iface) == ERR_OK ? 0 : -12;
+}
+
+uint32_t net_step(void *context)
+{
+	enum { FRAME_BUDGET = 64 };
+	unsigned frames = 0;
+
+	current_relay = context;
+	sys_check_timeouts();
+	while (frames < FRAME_BUDGET && device_input(&iface))
+		frames++;
+	current_relay = NULL;
+	return frames == FRAME_BUDGET ? 0 : sys_timeouts_sleeptime();
+}
+
+ptrdiff_t net_peek(struct peer *p, const uint8_t **data)
+{
+	if (!p->pcb)
+		return -2;
+	/* Reassembled packets can start with an empty header-only pbuf. */
+	while (p->input && !p->input->len) {
+		struct pbuf *head = p->input;
+		p->input = head->next;
+		head->next = NULL;
+		pbuf_free(head);
+	}
+	if (!p->input)
+		return p->eof ? -1 : 0;
+	*data = p->input->payload;
+	return p->input->len;
+}
+
+void net_consume(struct peer *p, size_t len)
+{
+	p->input = pbuf_free_header(p->input, (u16_t)len);
+	tcp_recved(p->pcb, (u16_t)len);
+}
+
+size_t net_write(struct peer *p, const uint8_t *data, size_t len)
+{
+	if (!p->pcb)
+		return 0;
+	u16_t room = tcp_sndbuf(p->pcb);
+	u16_t take = (u16_t)LWIP_MIN(len, room);
+	if (!take || tcp_write(p->pcb, data, take, TCP_WRITE_FLAG_COPY) != ERR_OK)
+		return 0;
+	if (room == TCP_SND_BUF) {
+		p->activity_tick = p->pcb->tmr;
+		p->active_at = sys_now();
+	}
+	tcp_output(p->pcb);
+	return take;
+}
+
+static void discard_input(struct peer *p)
+{
+	if (p->input) {
+		if (p->pcb)
+			tcp_recved(p->pcb, p->input->tot_len);
+		pbuf_free(p->input);
+		p->input = NULL;
+	}
+}
+
+static void detach(struct tcp_pcb *pcb)
+{
+	tcp_arg(pcb, NULL);
+	tcp_recv(pcb, NULL);
+	tcp_err(pcb, NULL);
+	tcp_poll(pcb, NULL, 0);
+}
+
+/* lwIP calls this only while the closing PCB is still active. Each ACK
+ * advancing the stream resets its poll timer. A stalled close is bounded
+ * without retaining the peer or its HTTP/WebSocket session. */
+static err_t close_timeout(void *arg, struct tcp_pcb *pcb)
+{
+	LWIP_UNUSED_ARG(arg);
+	tcp_abort(pcb);
+	return ERR_ABRT;
+}
+
+int net_close(struct peer *p)
+{
+	discard_input(p);
+	if (p->pcb) {
+		/* Queue FIN as soon as all data is on the wire, including when
+		 * the peer is waiting for EOF before it sends a delayed ACK. */
+		if (p->pcb->unsent)
+			return 0;
+		detach(p->pcb);
+		p->pcb->polltmr = 0;
+		tcp_poll(p->pcb, close_timeout, 20); /* 20 TCP slow timer ticks = 10 seconds */
+		if (tcp_close(p->pcb) != ERR_OK) {
+			tcp_arg(p->pcb, p);
+			tcp_recv(p->pcb, peer_recv);
+			tcp_err(p->pcb, peer_error);
+			tcp_poll(p->pcb, peer_poll, 2);
+			return 0;
+		}
+	}
+	mem_free(p);
+	return 1;
+}
+
+void net_abort(struct peer *p)
+{
+	discard_input(p);
+	if (p->pcb) {
+		detach(p->pcb);
+		tcp_abort(p->pcb);
+	}
+	mem_free(p);
+}
