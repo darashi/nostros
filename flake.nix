@@ -34,6 +34,7 @@
         pname = "nostros";
         version = "0.1.0";
         src = unikraft;
+        patches = [ ./patches/unikraft-pic-cascade.patch ];
         nativeBuildInputs = with pkgs; [ rust bison flex inetutils perl python3 unzip wget which ];
         # Unikraft 0.21 uses pre-C23 declarations for its constructor table.
         UK_CFLAGS = "-std=gnu17";

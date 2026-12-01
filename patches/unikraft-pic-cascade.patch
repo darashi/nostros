@@ -1,0 +1,6 @@
+--- a/drivers/ukintctlr/xpic/pic.c
++++ b/drivers/ukintctlr/xpic/pic.c
+@@ -68 +68,2 @@ static void PIC_remap(int offset1, int offset2)
+-	uk_arch_x86_64_outb(PIC1_DATA, a1); /* restore saved masks. */
++	/* Firmware may leave IRQ2 masked, blocking all interrupts from the slave. */
++	uk_arch_x86_64_outb(PIC1_DATA, a1 & ~(1U << 2));
