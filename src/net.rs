@@ -1,8 +1,10 @@
 //! Fair scheduling of the HTTP and WebSocket connections accepted by lwIP.
 
 use alloc::vec::Vec;
+use core::fmt;
 
-use crate::{connection::Connection, relay::Relay};
+use crate::connection::Connection;
+use crate::relay::{MAX_RESIDENT_BYTES, Relay, Stats};
 
 const MESSAGES_PER_PASS: usize = 16;
 const DRAIN_MS: u64 = 10_000;
@@ -90,6 +92,59 @@ impl<T: Transport> Client<T> {
     }
 }
 
+/// A snapshot of the relay's state for the console.
+pub struct Status {
+    pub uptime_s: u64,
+    pub connections: usize,
+    pub relay: Stats,
+    pub heap_used: usize,
+    pub heap_size: usize,
+    pub low_memory: bool,
+}
+
+/// Bytes in KiB below 1 MiB and in MiB above, with one decimal place rounded down, since the
+/// kernel has no floats.
+struct Bytes(usize);
+
+impl fmt::Display for Bytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const MIB: u64 = 1024 * 1024;
+        let (unit, name) = if self.0 as u64 >= MIB { (MIB, "MiB") } else { (1024, "KiB") };
+        let tenths = self.0 as u64 * 10 / unit;
+        write!(f, "{}.{} {name}", tenths / 10, tenths % 10)
+    }
+}
+
+impl fmt::Display for Status {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = self.uptime_s;
+        let relay = &self.relay;
+        write!(
+            f,
+            "Status: up {}d {:02}:{:02}:{:02}, {} connections, {} WebSocket, {} subscriptions, \
+             {} events in {} of {}, {} accepted, {} rejected, heap {} of {} used",
+            s / 86400,
+            s / 3600 % 24,
+            s / 60 % 60,
+            s % 60,
+            self.connections,
+            relay.sessions,
+            relay.subscriptions,
+            relay.events,
+            Bytes(relay.event_bytes),
+            Bytes(MAX_RESIDENT_BYTES),
+            relay.accepted,
+            relay.rejected,
+            Bytes(self.heap_used),
+            Bytes(self.heap_size),
+        )?;
+        if self.low_memory {
+            f.write_str(", low on memory")?;
+        }
+        Ok(())
+    }
+}
+
 pub struct Net<T> {
     clients: Vec<Client<T>>,
     relay: Relay,
@@ -100,6 +155,17 @@ impl<T: Transport> Net<T> {
         Self {
             clients: Vec::new(),
             relay: Relay::new(),
+        }
+    }
+
+    pub fn status(&self, uptime_s: u64) -> Status {
+        Status {
+            uptime_s,
+            connections: self.clients.len(),
+            relay: self.relay.stats(),
+            heap_used: crate::heap::used(),
+            heap_size: crate::heap::CAPACITY,
+            low_memory: crate::heap::under_pressure(),
         }
     }
 
@@ -295,7 +361,7 @@ mod tests {
         assert_eq!(net.service(129_999, NOW), Some(130_000));
         net.service(130_000, NOW);
         assert!(net.clients.is_empty());
-        assert_eq!(net.relay.session_count(), 0);
+        assert_eq!(net.relay.stats().sessions, 0);
     }
 
     #[test]
@@ -371,6 +437,49 @@ mod tests {
     }
 
     #[test]
+    fn status_line_reports_counts_and_memory_in_tenths_of_a_mebibyte() {
+        const MIB: usize = 1024 * 1024;
+        let mut net = Net::new();
+        net.accept(Buffer::new(UPGRADE), 0);
+        net.service(0, NOW);
+        let status = net.status(5);
+        assert_eq!(
+            (status.uptime_s, status.connections, status.relay.sessions),
+            (5, 1, 1)
+        );
+        let mut status = Status {
+            uptime_s: 93_784,
+            connections: 12,
+            relay: Stats {
+                sessions: 8,
+                subscriptions: 23,
+                events: 1834,
+                event_bytes: 5 * MIB + 210_000,
+                accepted: 4210,
+                rejected: 37,
+            },
+            // Just under 34.2 MiB.
+            heap_used: 34 * MIB + MIB / 5 - 1,
+            heap_size: 96 * MIB,
+            low_memory: false,
+        };
+        assert_eq!(
+            format!("{status}"),
+            "Status: up 1d 02:03:04, 12 connections, 8 WebSocket, 23 subscriptions, \
+             1834 events in 5.2 MiB of 16.0 MiB, 4210 accepted, 37 rejected, \
+             heap 34.1 MiB of 96.0 MiB used"
+        );
+        status.uptime_s = 59;
+        status.relay.event_bytes = 2048 + 50;
+        status.heap_used = MIB - 1;
+        status.low_memory = true;
+        let line = format!("{status}");
+        assert!(line.starts_with("Status: up 0d 00:00:59, "));
+        assert!(line.contains(" events in 2.0 KiB of 16.0 MiB, "));
+        assert!(line.ends_with(" heap 1023.9 KiB of 96.0 MiB used, low on memory"));
+    }
+
+    #[test]
     fn half_close_retries_and_reset_releases_an_open_session() {
         let mut net = Net::new();
         let mut half_closed = Buffer::new(b"GET / HTTP/1.1\r\n");
@@ -388,6 +497,6 @@ mod tests {
         net.clients[0].peer.reset = true;
         net.service(6, NOW);
         assert!(net.clients.is_empty());
-        assert_eq!(net.relay.session_count(), 0);
+        assert_eq!(net.relay.stats().sessions, 0);
     }
 }

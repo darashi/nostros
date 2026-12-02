@@ -70,6 +70,8 @@ fn block_size(layout: Layout) -> Option<usize> {
 struct Region {
     arena: *mut u8,
     trees: &'static mut [u8],
+    // Bytes in allocated blocks, including rounding to a power of two.
+    used: usize,
 }
 
 // SAFETY: The region is owned by the heap, and its mutex serializes all access.
@@ -102,6 +104,7 @@ impl<const N: usize> Heap<N> {
         *self.region.lock() = Some(Region {
             arena: memory,
             trees,
+            used: 0,
         });
     }
 
@@ -128,7 +131,7 @@ unsafe impl<const N: usize> GlobalAlloc for Heap<N> {
             return ptr::null_mut();
         };
         let mut region = self.region.lock();
-        let Some(Region { arena, trees }) = region.as_mut() else {
+        let Some(Region { arena, trees, used }) = region.as_mut() else {
             return ptr::null_mut();
         };
         let (first, second) = trees.split_at_mut(2 * Self::FIRST / MIN_BLOCK);
@@ -137,6 +140,7 @@ unsafe impl<const N: usize> GlobalAlloc for Heap<N> {
         else {
             return ptr::null_mut();
         };
+        *used += block;
         let base = arena.wrapping_add(offset);
         base.wrapping_add(base.align_offset(layout.align()))
     }
@@ -144,7 +148,8 @@ unsafe impl<const N: usize> GlobalAlloc for Heap<N> {
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         let block = block_size(layout).unwrap();
         let mut region = self.region.lock();
-        let Region { arena, trees } = region.as_mut().unwrap();
+        let Region { arena, trees, used } = region.as_mut().unwrap();
+        *used -= block;
         let offset = ptr.addr() - arena.addr();
         let (first, second) = trees.split_at_mut(2 * Self::FIRST / MIN_BLOCK);
         if offset < Self::FIRST {
@@ -204,10 +209,27 @@ pub(crate) fn under_pressure() -> bool {
     !HEAP.has_free_block(2 * 1024 * 1024)
 }
 
+/// Bytes in allocated blocks of the relay heap.
+#[cfg(not(test))]
+pub(crate) fn used() -> usize {
+    HEAP.region.lock().as_ref().map_or(0, |region| region.used)
+}
+
+#[cfg(not(test))]
+pub(crate) const CAPACITY: usize = HEAP_SIZE;
+
 #[cfg(test)]
 pub(crate) fn under_pressure() -> bool {
     false // Unit tests use the host allocator.
 }
+
+#[cfg(test)]
+pub(crate) fn used() -> usize {
+    0
+}
+
+#[cfg(test)]
+pub(crate) const CAPACITY: usize = 0;
 
 #[cfg(test)]
 mod tests {
@@ -229,6 +251,25 @@ mod tests {
             .trees
             .iter()
             .all(|&n| n == 0)
+    }
+
+    #[test]
+    fn used_bytes_follow_allocation_and_release() {
+        let heap = heap();
+        let used = || heap.region.lock().as_ref().unwrap().used;
+        let small = Layout::from_size_align(27, 16).unwrap();
+        let large = Layout::from_size_align(5000, 8).unwrap();
+        // SAFETY: Both layouts are nonempty, and each allocation is freed once.
+        unsafe {
+            let a = heap.alloc(small);
+            assert_eq!(used(), MIN_BLOCK);
+            let b = heap.alloc(large);
+            assert_eq!(used(), MIN_BLOCK + 8192);
+            heap.dealloc(a, small);
+            assert_eq!(used(), 8192);
+            heap.dealloc(b, large);
+        }
+        assert_eq!(used(), 0);
     }
 
     #[test]

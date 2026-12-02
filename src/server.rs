@@ -24,6 +24,8 @@ unsafe extern "C" {
     fn ukplat_wall_clock() -> u64;
 }
 
+const STATUS_INTERVAL_MS: u64 = 60_000;
+
 fn monotonic_ns() -> u64 {
     // SAFETY: Unikraft initializes its monotonic clock before main.
     unsafe { ukplat_monotonic_clock() }
@@ -169,6 +171,7 @@ fn static_ipv6(argc: c_int, argv: *mut *mut c_char) -> Option<ipv6::Static> {
 
 #[unsafe(no_mangle)]
 extern "C" fn main(argc: c_int, argv: *mut *mut c_char) -> c_int {
+    let boot_ms = monotonic_ns() / 1_000_000;
     if !crate::heap::reserved() {
         log(b"Not enough memory for the relay heap\r\n");
         return 1;
@@ -192,18 +195,26 @@ extern "C" fn main(argc: c_int, argv: *mut *mut c_char) -> c_int {
     }
     let mut net = Net::<Peer>::new();
     log(b"Waiting for a DHCP lease\r\n");
+    let mut next_status_ms = boot_ms + STATUS_INTERVAL_MS;
     loop {
         // SAFETY: callbacks only borrow net inside this call on the main thread.
         let delay_ms = unsafe { net_step((&raw mut net).cast()) };
         let now_ns = monotonic_ns();
+        let now_ms = now_ns / 1_000_000;
         let stack_deadline =
             (delay_ms != u32::MAX).then(|| now_ns.saturating_add(u64::from(delay_ms) * 1_000_000));
         let app_deadline = net
-            .service(now_ns / 1_000_000, unix_seconds())
+            .service(now_ms, unix_seconds())
             .map(|ms| ms.saturating_mul(1_000_000));
+        if now_ms >= next_status_ms {
+            let uptime_s = (now_ms - boot_ms) / 1000;
+            let _ = writeln!(Console, "{}\r", net.status(uptime_s));
+            next_status_ms = now_ms + STATUS_INTERVAL_MS;
+        }
         let timeout = stack_deadline
             .into_iter()
             .chain(app_deadline)
+            .chain([next_status_ms.saturating_mul(1_000_000)])
             .min()
             .map_or(u64::MAX, |at| at.saturating_sub(monotonic_ns()));
         if timeout > 0 {

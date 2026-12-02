@@ -487,11 +487,11 @@ mod tests {
     fn overlapping_upgrades_release_their_sessions() {
         let mut relay = Relay::new();
         let sessions: Vec<_> = (0..1024).map(|_| open(&mut relay, 0)).collect();
-        assert_eq!(relay.session_count(), sessions.len());
+        assert_eq!(relay.stats().sessions, sessions.len());
         for connection in sessions {
             connection.release(&mut relay);
         }
-        assert_eq!(relay.session_count(), 0);
+        assert_eq!(relay.stats().sessions, 0);
     }
 
     #[test]

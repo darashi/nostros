@@ -13,7 +13,7 @@ use crate::json::quote;
 use crate::protocol::{Command, Event, Filter, Rejection};
 
 const MAX_EVENTS: usize = 4096;
-const MAX_RESIDENT_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_RESIDENT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SUBSCRIPTIONS: usize = 16;
 const MAX_FILTER_BYTES: usize = 128 * 1024;
 // A filter returns at most this many stored events, with or without its own `limit`.
@@ -593,6 +593,15 @@ impl Session {
     }
 }
 
+pub struct Stats {
+    pub sessions: usize,
+    pub subscriptions: usize,
+    pub events: usize,
+    pub event_bytes: usize,
+    pub accepted: u64,
+    pub rejected: u64,
+}
+
 pub struct Relay {
     store: Store,
     budget: Option<Arc<AtomicUsize>>,
@@ -601,6 +610,7 @@ pub struct Relay {
     sessions: BTreeMap<usize, Session>,
     next_session: usize,
     admitted: u64,
+    rejected: u64,
 }
 
 impl Relay {
@@ -613,6 +623,7 @@ impl Relay {
             sessions: BTreeMap::new(),
             next_session: 0,
             admitted: 0,
+            rejected: 0,
         }
     }
 
@@ -633,9 +644,15 @@ impl Relay {
         self.sessions.remove(&id);
     }
 
-    #[cfg(test)]
-    pub fn session_count(&self) -> usize {
-        self.sessions.len()
+    pub fn stats(&self) -> Stats {
+        Stats {
+            sessions: self.sessions.len(),
+            subscriptions: self.sessions.values().map(|s| s.subscriptions.len()).sum(),
+            events: self.store.ids.len(),
+            event_bytes: self.budget.as_ref().map_or(0, |b| b.load(Relaxed)),
+            accepted: self.admitted,
+            rejected: self.rejected,
+        }
     }
 
     pub fn next(&mut self, id: usize) -> Result<Option<Reply>, DeliveryError> {
@@ -648,7 +665,10 @@ impl Relay {
             return;
         };
         let response = match error {
-            Rejection::Event(event, reason) => Message::Ok(event, false, reason),
+            Rejection::Event(event, reason) => {
+                self.rejected += 1;
+                Message::Ok(event, false, reason)
+            }
             Rejection::Req(sub, reason) => {
                 session.close(&sub);
                 Message::Closed(sub, reason)
@@ -713,6 +733,7 @@ impl Relay {
                     Ok(None) => (true, "duplicate: already accepted"),
                     Err(reason) => (false, *reason),
                 };
+                self.rejected += u64::from(!accepted);
                 self.sessions
                     .get_mut(&id)
                     .unwrap()
@@ -1230,6 +1251,31 @@ mod tests {
         expected.insert(MAX_REPLIES - LIVE_RESERVE_REPLIES + 1, 2001);
         assert_eq!(events, expected);
         assert_nothing_pinned(&relay);
+    }
+
+    #[test]
+    fn stats_count_accepted_and_rejected_events_but_not_duplicates() {
+        let mut relay = Relay::new();
+        let reader = relay.connect().unwrap();
+        let writer = relay.connect().unwrap();
+        relay.handle(reader, Command::Req("s".into(), vec![Filter::default()]));
+        relay.handle(writer, Command::Event(event(1, 1)));
+        relay.handle(writer, Command::Event(event(1, 1)));
+        relay.handle(writer, Command::Event(event(3, 0)));
+        // An older profile of the same author is outranked by the stored one.
+        relay.handle(writer, Command::Event(event(2, 0)));
+        relay.reject(
+            writer,
+            Rejection::Event(event(4, 1).id, "invalid: bad signature"),
+        );
+        let stats = relay.stats();
+        assert_eq!(stats.sessions, 2);
+        assert_eq!(stats.subscriptions, 1);
+        assert_eq!(stats.events, 2);
+        assert_eq!(stats.accepted, 2);
+        assert_eq!(stats.rejected, 2);
+        let stored: usize = relay.store.ids.values().map(|e| e.row.charge).sum();
+        assert_eq!(stats.event_bytes, stored);
     }
 
     #[test]
