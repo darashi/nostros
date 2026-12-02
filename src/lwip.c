@@ -3,25 +3,27 @@
  * ownership of a peer. Only net_step invokes the TCP callbacks. No callback
  * keeps a reference to the Rust event loop between turns.
  */
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
-#include <uk/plat/time.h>
-
-#include "device.h"
 #include "nostros_hooks.h"
 #include "lwip/dhcp.h"
 #include "lwip/etharp.h"
 #include "lwip/ethip6.h"
 #include "lwip/init.h"
 #include "lwip/mem.h"
+#include "lwip/sys.h"
 #include "lwip/tcp.h"
 #include "lwip/timeouts.h"
 #include "netif/ethernet.h"
 
 extern int relay_accepted(void *context, void *peer);
 extern void relay_address(uint8_t family, const uint8_t *addr, uint8_t prefix, int added);
+extern const uint8_t *nic_receive(size_t *len);
+extern void nic_release(void);
+extern bool nic_transmit(const uint8_t *frame, size_t len);
 
 static struct netif iface;
 static netif_ext_callback_t address_callback;
@@ -41,9 +43,30 @@ struct peer {
 	u32_t active_at;
 };
 
-u32_t sys_now(void)
+/* Feed at most one Ethernet frame to lwIP. Once accepted, lwIP owns the pbuf. */
+static int device_input(struct netif *iface)
 {
-	return (u32_t)(ukplat_monotonic_clock() / 1000000);
+	size_t len;
+	const uint8_t *frame = nic_receive(&len);
+	struct pbuf *p;
+
+	if (!frame)
+		return 0;
+	p = pbuf_alloc(PBUF_RAW, (u16_t)len, PBUF_RAM);
+	if (p && (pbuf_take(p, frame, (u16_t)len) != ERR_OK || iface->input(p, iface) != ERR_OK))
+		pbuf_free(p);
+	nic_release();
+	return 1;
+}
+
+static err_t device_output(struct netif *iface, struct pbuf *p)
+{
+	uint8_t frame[ETH_HWADDR_LEN * 2 + 2 + 1500];
+	LWIP_UNUSED_ARG(iface);
+	if (p->tot_len > sizeof(frame))
+		return ERR_BUF;
+	pbuf_copy_partial(p, frame, p->tot_len, 0);
+	return nic_transmit(frame, p->tot_len) ? ERR_OK : ERR_IF;
 }
 
 static int on_static_prefix(const ip6_addr_t *dest)
@@ -171,17 +194,13 @@ static err_t accepted(void *arg, struct tcp_pcb *pcb, err_t err)
 	return relay_accepted(current_relay, p) ? ERR_OK : ERR_ABRT;
 }
 
-int net_start(const uint8_t *address, uint8_t prefix, const uint8_t *gateway)
+int net_start(const uint8_t *mac, const uint8_t *address, uint8_t prefix, const uint8_t *gateway)
 {
 	struct tcp_pcb *pcb, *listener;
-	uint8_t mac[ETH_HWADDR_LEN];
-	int rc = device_init(mac);
-	if (rc < 0)
-		return rc;
 
 	lwip_init();
 	configured_prefix = prefix;
-	if (!netif_add_noaddr(&iface, mac, interface_init, ethernet_input))
+	if (!netif_add_noaddr(&iface, (void *)mac, interface_init, ethernet_input))
 		return -8;
 	netif_set_default(&iface);
 	netif_add_ext_callback(&address_callback, address_changed);

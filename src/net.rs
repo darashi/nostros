@@ -164,7 +164,7 @@ impl<T: Transport> Net<T> {
             connections: self.clients.len(),
             relay: self.relay.stats(),
             heap_used: crate::heap::used(),
-            heap_size: crate::heap::CAPACITY,
+            heap_size: crate::heap::capacity(),
             low_memory: crate::heap::under_pressure(),
         }
     }

@@ -7,6 +7,8 @@ mod crypto;
 mod heap;
 mod ipv6;
 mod json;
+#[cfg(not(test))]
+mod kernel;
 mod net;
 mod protocol;
 mod relay;

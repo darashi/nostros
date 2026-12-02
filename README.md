@@ -1,6 +1,6 @@
 # nostros
 
-nostros is an in-memory Nostr relay. It accepts NIP-01 messages over WebSocket at `/` and verifies each event's canonical SHA-256 ID and BIP-340 signature before accepting it. The Rust server and [lwIP](https://github.com/lwip-tcpip/lwip) run on Unikraft in one event loop over virtio-net. [NIP-01 revision implemented](https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/01.md)
+nostros is an in-memory Nostr relay. It accepts NIP-01 messages over WebSocket at `/` and verifies each event's canonical SHA-256 ID and BIP-340 signature before accepting it. The Rust server and [lwIP](https://github.com/lwip-tcpip/lwip) run in one event loop over virtio-net on a small x86_64 kernel of its own. [NIP-01 revision implemented](https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/01.md)
 
 ## Run
 
@@ -63,7 +63,7 @@ The protocol limits follow yabu.me and r.kojira.io, two strfry relays for Japane
 
 History enters the outgoing queue a page at a time as the client reads, so a long replay holds only a queue's worth of events awaiting delivery. Each query returns every matching retained event up to each filter's `limit`, however many other queries on the connection are still replaying; those queries take turns at the room in the queue. A filter without `limit` returns at most the 500 newest matching retained events, and a larger `limit` is lowered to 500, as strfry does with its default `maxFilterLimit`. A request with several filters can return more, since each filter has its own cap and each event is sent once. The relay keeps 32 messages and 128 KiB of the queue free for live traffic. If a live reader exhausts its outgoing queue, the relay closes that connection so the client can resubscribe and request missed history.
 
-One lwIP listener serves port 80 over both IP families. Its accept callback hands each new connection to the relay. lwIP allocates TCP connection state and segment descriptors from the Unikraft heap as needed. The relay allocates WebSocket session state from its 96 MiB Rust heap when a client upgrades. Capacity depends on the subscriptions and data queued for each client. If the Rust heap has no free contiguous 8 MiB block for processing messages, the relay stops admitting connections and can close clients that need to process input or deliver queued replies. It resumes accepting connections once enough memory is free.
+One lwIP listener serves port 80 over both IP families. Its accept callback hands each new connection to the relay. lwIP allocates TCP connection state and segment descriptors from the network heap as needed. The relay allocates WebSocket session state from its Rust heap when a client upgrades. At boot, the network heap keeps an eighth of free memory and the Rust heap takes the largest size that fits in the rest: 96 MiB with 128 MiB of RAM, 192 MiB with 256 MiB and 768 MiB with 1 GiB. The kernel maps only the first 4 GiB, so memory above it goes unused. The network heap then takes what remains. Capacity depends on the subscriptions and data queued for each client. If the Rust heap has no free contiguous 8 MiB block for processing messages, the relay stops admitting connections and can close clients that need to process input or deliver queued replies. It resumes accepting connections once enough memory is free.
 
 The console prints a status line every minute. It reports the uptime, open TCP connections, WebSocket sessions and subscriptions, the retained events and their share of the 16 MiB budget, events accepted and rejected since boot, and Rust heap use. The line ends with `low on memory` while the relay is refusing new connections.
 
@@ -71,9 +71,9 @@ Each slow reader can hold its outgoing queue, one refill of up to 16 KiB plus on
 
 ## Build and test
 
-`nix build` writes the bootable kernel to `result/nostros_qemu-x86_64`. Press Ctrl+C in the QEMU terminal to stop a running guest.
+`nix build` writes the bootable kernel to `result/nostros`. Press Ctrl+C in the QEMU terminal to stop a running guest.
 
-The kernel uses Rust's `core` and `alloc` and links lwIP's C implementation. The guest test client runs on the host and uses `std`. Both Cargo packages build without external crates. The flake supplies the Rust toolchain, Unikraft, lwIP and QEMU.
+The kernel uses Rust's `core` and `alloc` and links lwIP's C implementation. It runs on one CPU. A Multiboot loader starts it in `src/kernel/boot.rs`, which switches to long mode and maps the first 4 GiB of physical memory one to one. The kernel takes its clock from the PIT at 1 kHz and the CMOS real-time clock, and drives one legacy virtio-net PCI device. Its only console is the first serial port. `make LWIPDIR=<lwIP src>` builds it outside Nix. The guest test client runs on the host and uses `std`. Both Cargo packages build without external crates. The flake supplies the Rust toolchain, lwIP and QEMU.
 
 Run `nix flake check` for the full suite, or `nix develop -c cargo test --frozen --release --lib` for the unit tests alone. The Rust unit tests cover the BIP-340 verification vectors, protocol handling and connection state transitions. The integration tests in `tests/guest` boot a fresh kernel per test and connect over TCP. The passt tests publish and read back events at both an autoconfigured and a static IPv6 address. They also hold 128 HTTP connections open across IPv4 and IPv6, check responses after clients close their write side, and verify live delivery to 512 simultaneous WebSocket subscribers while the HTTP endpoint remains available. They replay events signed with rust-nostr, sign larger events with a fixed test key, and check publishing, history queries including concurrent ones, live delivery, back-to-back HTTP requests, slow readers, closing a subscriber whose outgoing queue overflows and loss of history after a restart.
 
@@ -93,7 +93,7 @@ nix build --impure --expr '(builtins.getFlake (toString ./.)).lib.isoWith "nostr
 
 A VPS that starts custom images from an ISO can run it directly if the virtual machine provides:
 
-- an x86_64 KVM guest with at least 128 MiB of RAM (256 MiB is tested), of which the relay heap takes 102 MiB;
+- an x86_64 KVM guest with at least 128 MiB of RAM (256 MiB is tested), of which the relay heap takes about seven eighths;
 - a VirtIO PCI network adapter with the legacy interface, as QEMU's default transitional device offers;
 - an IPv4 address over DHCP, since the guest has no static IPv4 configuration;
 - for IPv6, router advertisements of a /64 prefix with the autonomous flag, or an address and gateway built into the ISO with `nostros.ipv6=`.

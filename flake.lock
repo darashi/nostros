@@ -19,8 +19,7 @@
     "root": {
       "inputs": {
         "nixpkgs": "nixpkgs",
-        "rust-overlay": "rust-overlay",
-        "unikraft": "unikraft"
+        "rust-overlay": "rust-overlay"
       }
     },
     "rust-overlay": {
@@ -40,23 +39,6 @@
       "original": {
         "owner": "oxalica",
         "repo": "rust-overlay",
-        "type": "github"
-      }
-    },
-    "unikraft": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1776675276,
-        "narHash": "sha256-pMXxFXDoqXIV0h/lstS+f/oPWglrwX4+tbJYs3O5gb0=",
-        "owner": "unikraft",
-        "repo": "unikraft",
-        "rev": "7351f8b563c9e6773da9fdd5bacde6ac91e32112",
-        "type": "github"
-      },
-      "original": {
-        "owner": "unikraft",
-        "ref": "RELEASE-0.21.0",
-        "repo": "unikraft",
         "type": "github"
       }
     }

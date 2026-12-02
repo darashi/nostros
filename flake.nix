@@ -1,5 +1,5 @@
 {
-  description = "An in-memory NIP-01 Nostr relay on Unikraft";
+  description = "An in-memory NIP-01 Nostr relay on its own x86_64 kernel";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
@@ -7,13 +7,9 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    unikraft = {
-      url = "github:unikraft/unikraft/RELEASE-0.21.0";
-      flake = false;
-    };
   };
 
-  outputs = { self, nixpkgs, rust-overlay, unikraft }:
+  outputs = { self, nixpkgs, rust-overlay }:
     let
       system = "x86_64-linux";
       pkgs = import nixpkgs { inherit system; overlays = [ rust-overlay.overlays.default ]; };
@@ -29,14 +25,10 @@
       kernel = pkgs.stdenv.mkDerivation {
         pname = "nostros";
         version = "0.1.0";
-        src = unikraft;
-        patches = [ ./patches/unikraft-pic-cascade.patch ];
-        nativeBuildInputs = with pkgs; [ rust bison flex inetutils perl python3 unzip wget which ];
-        # Unikraft 0.21 uses pre-C23 declarations for its constructor table.
-        UK_CFLAGS = "-std=gnu17";
-        UK_ASFLAGS = "-Wa,--noexecstack";
+        src = self;
+        nativeBuildInputs = [ rust ];
         hardeningDisable = [ "all" ];
-        # Unikraft has already stripped and wrapped the kernel for Multiboot.
+        # The Makefile has already stripped the kernel and converted it for Multiboot.
         dontFixup = true;
         postPatch = ''
           mkdir lwip
@@ -44,18 +36,15 @@
           patch -d lwip -p1 < ${./patches/lwip-nd6-unicast-prefix.patch}
           patch -d lwip -p1 < ${./patches/lwip-nd6-static-neighbor-source.patch}
           patch -d lwip -p1 < ${./patches/lwip-tcp-heap.patch}
-          patchShebangs support
         '';
         buildPhase = ''
           runHook preBuild
-          flags=(A=${self} N=nostros "O=$PWD/build" "C=$PWD/.config" "LWIPDIR=$PWD/lwip/src")
-          cargo test --manifest-path ${self}/Cargo.toml --frozen --release --lib --target-dir "$PWD/host-tests"
-          make "''${flags[@]}" UK_DEFCONFIG=${./defconfig} defconfig
-          make -j"$NIX_BUILD_CORES" "''${flags[@]}" all
+          cargo test --frozen --release --lib --target-dir "$PWD/host-tests"
+          make -j"$NIX_BUILD_CORES" LWIPDIR="$PWD/lwip/src"
           runHook postBuild
         '';
         installPhase = ''
-          install -Dm644 build/nostros_qemu-x86_64 "$out/nostros_qemu-x86_64"
+          install -Dm644 build/nostros "$out/nostros"
         '';
       };
       limine = pkgs.limine.override { buildCDs = true; };
@@ -67,7 +56,7 @@
         inherit cmdline;
       } ''
         mkdir -p image/boot "$out"
-        cp ${kernel}/nostros_qemu-x86_64 image/boot/nostros
+        cp ${kernel}/nostros image/boot/nostros
         cp ${limine}/share/limine/limine-{bios.sys,bios-cd.bin,uefi-cd.bin} image/boot/
         cat > image/boot/limine.conf <<'EOF'
         timeout: 0
@@ -107,7 +96,7 @@
           -m 256M -cpu max -device virtio-net-pci,netdev=net0,disable-modern=on \
           -netdev "$netdev" ${bootArgs} "$@"
       '';
-      runner = qemu "-kernel ${kernel}/nostros_qemu-x86_64";
+      runner = qemu "-kernel ${kernel}/nostros";
       # Boot the ISO from a virtual CD-ROM and check the HTTP response.
       isoRunner = qemu "-boot order=d -cdrom ${iso}/nostros.iso";
       # host is the loopback address to reach the guest on, and env sets up the runner for it.
@@ -155,6 +144,9 @@
           installPhase = ''touch "$out"'';
         };
       };
-      devShells.${system}.default = pkgs.mkShell { packages = [ rust ]; };
+      devShells.${system}.default = pkgs.mkShell {
+        packages = [ rust ];
+        hardeningDisable = [ "all" ];
+      };
     };
 }

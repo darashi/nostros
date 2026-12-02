@@ -20,9 +20,9 @@
 #define LWIP_ND6_NUM_ROUTERS       1
 #define LWIP_ND6_NUM_PREFIXES      1
 
-/* Packet data uses the Unikraft heap. The lwIP patch also uses it for TCP
- * control blocks and segment descriptors when their pool sizes are zero.
- * Other protocols and timers keep their reserved pools. */
+/* Packet data uses the kernel's network heap through malloc. The lwIP patch
+ * also uses it for TCP control blocks and segment descriptors when their pool
+ * sizes are zero. Other protocols and timers keep their reserved pools. */
 #define MEM_LIBC_MALLOC            1
 #define MEM_ALIGNMENT              8
 #define MEMP_NUM_TCP_PCB_LISTEN    1
@@ -31,11 +31,5 @@
 #define TCP_MSS                    1460
 #define TCP_WND                    (16 * 1024)
 #define TCP_SND_BUF                65535
-
-/* The virtio device negotiates partial checksums for incoming frames. */
-#define CHECKSUM_CHECK_IP          0
-#define CHECKSUM_CHECK_TCP         0
-#define CHECKSUM_CHECK_UDP         0
-#define CHECKSUM_CHECK_ICMP6       0
 
 #endif

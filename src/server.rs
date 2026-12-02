@@ -1,6 +1,6 @@
-//! Unikraft entry point and the Rust side of the single-threaded lwIP raw TCP adapter.
+//! The relay's event loop and the Rust side of the single-threaded lwIP raw TCP adapter.
 
-use core::ffi::{CStr, c_char, c_int, c_void};
+use core::ffi::{c_int, c_void};
 use core::fmt::Write;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::panic::PanicInfo;
@@ -9,32 +9,19 @@ use core::{ptr, slice};
 use crate::ipv6;
 use crate::net::{Input, Net, Transport};
 
+use crate::kernel::{Console, monotonic_ns, unix_seconds};
+
 unsafe extern "C" {
-    fn net_start(address: *const u8, prefix: u8, gateway: *const u8) -> c_int;
+    fn net_start(mac: *const u8, address: *const u8, prefix: u8, gateway: *const u8) -> c_int;
     fn net_step(context: *mut c_void) -> u32;
     fn net_peek(peer: *mut c_void, data: *mut *const u8) -> isize;
     fn net_consume(peer: *mut c_void, n: usize);
     fn net_write(peer: *mut c_void, bytes: *const u8, n: usize) -> usize;
     fn net_close(peer: *mut c_void) -> c_int;
     fn net_abort(peer: *mut c_void);
-    fn netif_wait(timeout_ns: u64);
-    fn uk_console_out(buf: *const c_char, len: usize) -> isize;
-    fn uk_pm_syscrash() -> !;
-    fn ukplat_monotonic_clock() -> u64;
-    fn ukplat_wall_clock() -> u64;
 }
 
 const STATUS_INTERVAL_MS: u64 = 60_000;
-
-fn monotonic_ns() -> u64 {
-    // SAFETY: Unikraft initializes its monotonic clock before main.
-    unsafe { ukplat_monotonic_clock() }
-}
-
-fn unix_seconds() -> i64 {
-    // SAFETY: Unikraft's RTC-backed wall clock is initialized before main.
-    unsafe { (ukplat_wall_clock() / 1_000_000_000) as i64 }
-}
 
 /// Supplies LWIP_RAND for TCP sequence numbers, ports and DHCP transaction IDs.
 #[unsafe(no_mangle)]
@@ -113,20 +100,6 @@ unsafe extern "C" fn relay_accepted(context: *mut c_void, peer: *mut c_void) -> 
     c_int::from(net.accept(Peer(peer), monotonic_ns() / 1_000_000))
 }
 
-fn log(message: &[u8]) {
-    // SAFETY: The buffer is readable for its entire length during the call.
-    unsafe { uk_console_out(message.as_ptr().cast(), message.len()) };
-}
-
-struct Console;
-
-impl Write for Console {
-    fn write_str(&mut self, message: &str) -> core::fmt::Result {
-        log(message.as_bytes());
-        Ok(())
-    }
-}
-
 #[unsafe(no_mangle)]
 unsafe extern "C" fn relay_address(family: u8, bytes: *const u8, prefix: u8, added: c_int) {
     // SAFETY: lwIP provides the network-order bytes of the indicated address family.
@@ -144,10 +117,9 @@ unsafe extern "C" fn relay_address(family: u8, bytes: *const u8, prefix: u8, add
     };
 }
 
-/// Reads nostros.ipv6= from the kernel command line, which ukboot splits into argv.
-fn static_ipv6(argc: c_int, argv: *mut *mut c_char) -> Option<ipv6::Static> {
-    // SAFETY: ukboot passes argc NUL-terminated strings that live for the whole run.
-    let args = (0..argc as usize).map(|i| unsafe { CStr::from_ptr(*argv.add(i)) }.to_bytes());
+/// Reads nostros.ipv6= from the kernel command line.
+fn static_ipv6(cmdline: &[u8]) -> Option<ipv6::Static> {
+    let args = cmdline.split(u8::is_ascii_whitespace);
     let value = ipv6::find_param(args)?;
     match ipv6::parse_static(value) {
         Ok(config) => {
@@ -169,32 +141,29 @@ fn static_ipv6(argc: c_int, argv: *mut *mut c_char) -> Option<ipv6::Static> {
     }
 }
 
-#[unsafe(no_mangle)]
-extern "C" fn main(argc: c_int, argv: *mut *mut c_char) -> c_int {
+/// Runs the relay. It returns only when the network cannot start.
+pub(crate) fn main(cmdline: &[u8], mac: [u8; 6]) {
     let boot_ms = monotonic_ns() / 1_000_000;
-    if !crate::heap::reserved() {
-        log(b"Not enough memory for the relay heap\r\n");
-        return 1;
-    }
-    let config = static_ipv6(argc, argv);
+    let config = static_ipv6(cmdline);
     let status = match config {
-        // SAFETY: net_start copies both 16-byte addresses before returning.
+        // SAFETY: net_start copies the MAC and both 16-byte addresses before returning.
         Some(c) => unsafe {
             net_start(
+                mac.as_ptr(),
                 c.address.octets().as_ptr(),
                 c.prefix,
                 c.gateway.octets().as_ptr(),
             )
         },
         // SAFETY: null requests SLAAC.
-        None => unsafe { net_start(ptr::null(), 0, ptr::null()) },
+        None => unsafe { net_start(mac.as_ptr(), ptr::null(), 0, ptr::null()) },
     };
     if status < 0 {
         let _ = writeln!(Console, "Failed to start the network ({status})\r");
-        return 1;
+        return;
     }
     let mut net = Net::<Peer>::new();
-    log(b"Waiting for a DHCP lease\r\n");
+    let _ = writeln!(Console, "Waiting for a DHCP lease\r");
     let mut next_status_ms = boot_ms + STATUS_INTERVAL_MS;
     loop {
         // SAFETY: callbacks only borrow net inside this call on the main thread.
@@ -211,16 +180,13 @@ extern "C" fn main(argc: c_int, argv: *mut *mut c_char) -> c_int {
             let _ = writeln!(Console, "{}\r", net.status(uptime_s));
             next_status_ms = now_ms + STATUS_INTERVAL_MS;
         }
-        let timeout = stack_deadline
+        let deadline = stack_deadline
             .into_iter()
             .chain(app_deadline)
             .chain([next_status_ms.saturating_mul(1_000_000)])
             .min()
-            .map_or(u64::MAX, |at| at.saturating_sub(monotonic_ns()));
-        if timeout > 0 {
-            // SAFETY: only the main thread waits on this device.
-            unsafe { netif_wait(timeout) };
-        }
+            .unwrap_or(u64::MAX);
+        crate::kernel::wait_until(deadline);
     }
 }
 
@@ -229,6 +195,5 @@ fn panic(info: &PanicInfo<'_>) -> ! {
     if let Some(location) = info.location() {
         let _ = writeln!(Console, "Relay panic at {location}");
     }
-    // SAFETY: Unikraft's crash handler takes no arguments and never returns.
-    unsafe { uk_pm_syscrash() }
+    crate::kernel::crash()
 }

@@ -5,8 +5,6 @@ use crate::sync::Mutex;
 
 const ALIGN: usize = 4096;
 const MIN_BLOCK: usize = 32;
-#[cfg(not(test))]
-const HEAP_SIZE: usize = 96 * 1024 * 1024;
 
 // Each power-of-two region has a binary buddy tree, indexed from 1. A zero
 // node is wholly free, a one is occupied, and larger values encode the
@@ -66,10 +64,12 @@ fn block_size(layout: Layout) -> Option<usize> {
         .checked_next_power_of_two()
 }
 
-// The arena and, right after it, its trees: memory handed over once at boot.
+// The arena and, right after it, its trees: memory handed over once at boot. The arena
+// is two power-of-two regions, the first `first` bytes long and the second the rest.
 struct Region {
     arena: *mut u8,
     trees: &'static mut [u8],
+    first: usize,
     // Bytes in allocated blocks, including rounding to a power of two.
     used: usize,
 }
@@ -77,33 +77,61 @@ struct Region {
 // SAFETY: The region is owned by the heap, and its mutex serializes all access.
 unsafe impl Send for Region {}
 
+impl Region {
+    fn split_trees(&mut self) -> (&mut [u8], &mut [u8]) {
+        self.trees.split_at_mut(2 * self.first / MIN_BLOCK)
+    }
+}
+
 // Allocations fail until init hands the heap its memory.
-struct Heap<const N: usize> {
+pub(crate) struct Heap {
     region: Mutex<Option<Region>>,
 }
 
-impl<const N: usize> Heap<N> {
-    const FIRST: usize = N.next_power_of_two() / 2;
-    const TREE: usize = 2 * N / MIN_BLOCK;
-    const BYTES: usize = N + Self::TREE;
-
-    const fn new() -> Self {
-        assert!(Self::FIRST.is_multiple_of(ALIGN));
-        assert!((N - Self::FIRST).is_power_of_two() && N - Self::FIRST >= MIN_BLOCK);
+impl Heap {
+    pub(crate) const fn new() -> Self {
         Self {
             region: Mutex::new(None),
         }
     }
 
+    /// Bytes that a heap of `size` bytes takes, arena and trees together.
+    pub(crate) const fn footprint(size: usize) -> usize {
+        size + 2 * size / MIN_BLOCK
+    }
+
+    /// The largest heap size, a sum of two powers of two, whose footprint fits in `bytes`.
+    pub(crate) fn fit(bytes: usize) -> Option<usize> {
+        let budget = bytes / (MIN_BLOCK + 2) * MIN_BLOCK;
+        let first = 1 << budget.checked_ilog2()?;
+        let size = match budget - first {
+            rest if rest >= MIN_BLOCK => first + (1 << rest.ilog2()),
+            _ => first,
+        };
+        Self::first(size).map(|_| size)
+    }
+
+    // The first region of a heap of `size` bytes, if the size is a valid sum of two powers
+    // of two and the second region starts on an ALIGN boundary.
+    fn first(size: usize) -> Option<usize> {
+        let first = size.checked_next_power_of_two()? / 2;
+        let second = size - first;
+        (first.is_multiple_of(ALIGN) && second.is_power_of_two() && second >= MIN_BLOCK)
+            .then_some(first)
+    }
+
     /// # Safety
-    /// `memory` must be ALIGN-aligned, valid for `BYTES` bytes and owned by the heap forever.
-    unsafe fn init(&self, memory: *mut u8) {
-        // SAFETY: The caller hands over `BYTES` bytes, and the trees follow the arena.
-        let trees = unsafe { slice::from_raw_parts_mut(memory.add(N), Self::TREE) };
+    /// `memory` must be ALIGN-aligned, valid for `footprint(size)` bytes and owned by the heap
+    /// forever. `size` must come from `fit`.
+    pub(crate) unsafe fn init(&self, memory: *mut u8, size: usize) {
+        let first = Self::first(size).expect("unsupported heap size");
+        // SAFETY: The caller hands over the footprint, and the trees follow the arena.
+        let trees = unsafe { slice::from_raw_parts_mut(memory.add(size), 2 * size / MIN_BLOCK) };
         trees.fill(0);
         *self.region.lock() = Some(Region {
             arena: memory,
             trees,
+            first,
             used: 0,
         });
     }
@@ -111,96 +139,77 @@ impl<const N: usize> Heap<N> {
     /// Checks the two buddy-tree roots without allocating or walking the arena.
     fn has_free_block(&self, bytes: usize) -> bool {
         debug_assert!(bytes >= MIN_BLOCK && bytes.is_power_of_two());
-        let guard = self.region.lock();
-        let Some(region) = guard.as_ref() else {
+        let mut guard = self.region.lock();
+        let Some(region) = guard.as_mut() else {
             return false;
         };
-        let (first, second) = region.trees.split_at(2 * Self::FIRST / MIN_BLOCK);
+        let (first, second) = region.split_trees();
         let wanted = (bytes / MIN_BLOCK).ilog2() as u8 + 1;
         [first, second]
             .iter()
             .any(|tree| available(tree[1], tree.len().ilog2() as u8) >= wanted)
     }
+
+    fn used(&self) -> usize {
+        self.region.lock().as_ref().map_or(0, |region| region.used)
+    }
+
+    // Each MIN_BLOCK of arena has two tree bytes.
+    #[cfg_attr(test, allow(dead_code))]
+    fn size(&self) -> usize {
+        self.region
+            .lock()
+            .as_ref()
+            .map_or(0, |region| region.trees.len() / 2 * MIN_BLOCK)
+    }
 }
 
 // SAFETY: alloc rounds each layout to a sufficiently large, aligned block.
 // Both operations hold the same lock and never allocate recursively.
-unsafe impl<const N: usize> GlobalAlloc for Heap<N> {
+unsafe impl GlobalAlloc for Heap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let Some(block) = block_size(layout) else {
             return ptr::null_mut();
         };
-        let mut region = self.region.lock();
-        let Some(Region { arena, trees, used }) = region.as_mut() else {
+        let mut guard = self.region.lock();
+        let Some(region) = guard.as_mut() else {
             return ptr::null_mut();
         };
-        let (first, second) = trees.split_at_mut(2 * Self::FIRST / MIN_BLOCK);
-        let Some(offset) =
-            take(first, block).or_else(|| take(second, block).map(|n| Self::FIRST + n))
+        let start = region.first;
+        let (first, second) = region.split_trees();
+        let Some(offset) = take(first, block).or_else(|| take(second, block).map(|n| start + n))
         else {
             return ptr::null_mut();
         };
-        *used += block;
-        let base = arena.wrapping_add(offset);
+        region.used += block;
+        let base = region.arena.wrapping_add(offset);
         base.wrapping_add(base.align_offset(layout.align()))
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         let block = block_size(layout).unwrap();
-        let mut region = self.region.lock();
-        let Region { arena, trees, used } = region.as_mut().unwrap();
-        *used -= block;
-        let offset = ptr.addr() - arena.addr();
-        let (first, second) = trees.split_at_mut(2 * Self::FIRST / MIN_BLOCK);
-        if offset < Self::FIRST {
+        let mut guard = self.region.lock();
+        let region = guard.as_mut().unwrap();
+        region.used -= block;
+        let offset = ptr.addr() - region.arena.addr();
+        let start = region.first;
+        let (first, second) = region.split_trees();
+        if offset < start {
             release(first, block, offset);
         } else {
-            release(second, block, offset - Self::FIRST);
+            release(second, block, offset - start);
         }
     }
 }
 
+/// Rust allocations of the relay.
 #[cfg(not(test))]
 #[global_allocator]
-static HEAP: Heap<HEAP_SIZE> = Heap::new();
+pub(crate) static RELAY: Heap = Heap::new();
 
-// A static arena would stretch the kernel image past 8 MiB, and UEFI firmware such as OVMF
-// keeps memory there, so Limine refuses to load the kernel. Take the arena from the free
-// memory instead, in a Unikraft constructor, which runs before ukboot hands the rest of the
-// free memory to its own allocator.
+/// lwIP's packet buffers, TCP state and the network device's rings, through the C allocator.
 #[cfg(not(test))]
-unsafe extern "C" {
-    fn ukplat_memregion_alloc(size: usize, kind: core::ffi::c_int, flags: u16) -> *mut u8;
-}
-
-#[cfg(not(test))]
-extern "C" fn reserve() {
-    const UKPLAT_MEMRT_RESERVED: core::ffi::c_int = 0x2;
-    const UKPLAT_MEMRF_READ_WRITE: u16 = 0x3;
-    // SAFETY: Constructors run once, on the boot CPU, while the memory regions are still free.
-    let memory = unsafe {
-        ukplat_memregion_alloc(
-            Heap::<HEAP_SIZE>::BYTES,
-            UKPLAT_MEMRT_RESERVED,
-            UKPLAT_MEMRF_READ_WRITE,
-        )
-    };
-    if !memory.is_null() {
-        // SAFETY: The region is page-aligned and taken out of the free memory for good.
-        unsafe { HEAP.init(memory) };
-    }
-}
-
-#[cfg(not(test))]
-#[used]
-#[unsafe(link_section = ".uk_ctortab0")]
-static RESERVE: extern "C" fn() = reserve;
-
-/// Whether the constructor found room for the heap.
-#[cfg(not(test))]
-pub(crate) fn reserved() -> bool {
-    HEAP.region.lock().is_some()
-}
+pub(crate) static NETWORK: Heap = Heap::new();
 
 /// Leave working space for parsing a maximum-size message, serializing its replies,
 /// and releasing sessions. A contiguous block also accounts for heap fragmentation.
@@ -208,17 +217,77 @@ pub(crate) fn reserved() -> bool {
 /// their vector's growth.
 #[cfg(not(test))]
 pub(crate) fn under_pressure() -> bool {
-    !HEAP.has_free_block(8 * 1024 * 1024)
+    !RELAY.has_free_block(8 * 1024 * 1024)
 }
 
 /// Bytes in allocated blocks of the relay heap.
 #[cfg(not(test))]
 pub(crate) fn used() -> usize {
-    HEAP.region.lock().as_ref().map_or(0, |region| region.used)
+    RELAY.used()
+}
+
+/// Bytes in the relay heap's arena.
+#[cfg(not(test))]
+pub(crate) fn capacity() -> usize {
+    RELAY.size()
+}
+
+// C callers pass no size to free, so each block starts with its length.
+#[cfg(not(test))]
+const HEADER: usize = 16;
+
+#[cfg(not(test))]
+fn c_layout(size: usize) -> Option<Layout> {
+    Layout::from_size_align(size.checked_add(HEADER)?, HEADER).ok()
 }
 
 #[cfg(not(test))]
-pub(crate) const CAPACITY: usize = HEAP_SIZE;
+#[unsafe(no_mangle)]
+extern "C" fn malloc(size: usize) -> *mut u8 {
+    let Some(layout) = c_layout(size) else {
+        return ptr::null_mut();
+    };
+    // SAFETY: The layout is nonempty.
+    let block = unsafe { NETWORK.alloc(layout) };
+    if block.is_null() {
+        return block;
+    }
+    // SAFETY: The block holds the header and `size` bytes after it.
+    unsafe {
+        block.cast::<usize>().write(size);
+        block.add(HEADER)
+    }
+}
+
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+extern "C" fn calloc(count: usize, size: usize) -> *mut u8 {
+    let Some(bytes) = count.checked_mul(size) else {
+        return ptr::null_mut();
+    };
+    let memory = malloc(bytes);
+    if !memory.is_null() {
+        // SAFETY: malloc returned `bytes` writable bytes.
+        unsafe { memory.write_bytes(0, bytes) };
+    }
+    memory
+}
+
+/// # Safety
+/// `memory` is null or came from malloc or calloc and has not been freed.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn free(memory: *mut u8) {
+    if memory.is_null() {
+        return;
+    }
+    // SAFETY: malloc stored the size in the header just before the caller's bytes.
+    unsafe {
+        let block = memory.sub(HEADER);
+        let layout = c_layout(block.cast::<usize>().read()).unwrap();
+        NETWORK.dealloc(block, layout);
+    }
+}
 
 #[cfg(test)]
 pub(crate) fn under_pressure() -> bool {
@@ -231,21 +300,25 @@ pub(crate) fn used() -> usize {
 }
 
 #[cfg(test)]
-pub(crate) const CAPACITY: usize = 0;
+pub(crate) fn capacity() -> usize {
+    0
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn heap() -> &'static Heap<49152> {
+    const SIZE: usize = 49152;
+
+    fn heap() -> &'static Heap {
         let heap = Box::leak(Box::new(Heap::new()));
-        let layout = Layout::from_size_align(Heap::<49152>::BYTES, ALIGN).unwrap();
+        let layout = Layout::from_size_align(Heap::footprint(SIZE), ALIGN).unwrap();
         // SAFETY: The leaked block is aligned, large enough and never used elsewhere.
-        unsafe { heap.init(std::alloc::alloc(layout)) };
+        unsafe { heap.init(std::alloc::alloc(layout), SIZE) };
         heap
     }
 
-    fn trees_empty(heap: &Heap<49152>) -> bool {
+    fn trees_empty(heap: &Heap) -> bool {
         heap.region
             .lock()
             .as_ref()
@@ -256,9 +329,20 @@ mod tests {
     }
 
     #[test]
+    fn fit_picks_the_largest_valid_size_within_the_footprint() {
+        assert_eq!(Heap::fit(Heap::footprint(SIZE)), Some(SIZE));
+        assert_eq!(Heap::fit(Heap::footprint(SIZE) - 1), Some(32768 + 8192));
+        let mib = 1024 * 1024;
+        assert_eq!(Heap::fit(150 * mib), Some(136 * mib));
+        assert_eq!(Heap::fit(22 * mib), Some(20 * mib));
+        assert_eq!(Heap::fit(Heap::footprint(96 * mib)), Some(96 * mib));
+        assert_eq!(Heap::fit(4096), None);
+    }
+
+    #[test]
     fn used_bytes_follow_allocation_and_release() {
         let heap = heap();
-        let used = || heap.region.lock().as_ref().unwrap().used;
+        let used = || heap.used();
         let small = Layout::from_size_align(27, 16).unwrap();
         let large = Layout::from_size_align(5000, 8).unwrap();
         // SAFETY: Both layouts are nonempty, and each allocation is freed once.
@@ -276,7 +360,7 @@ mod tests {
 
     #[test]
     fn allocation_fails_before_init() {
-        let heap = Heap::<49152>::new();
+        let heap = Heap::new();
         // SAFETY: The layout is nonempty.
         assert!(unsafe { heap.alloc(Layout::new::<u64>()) }.is_null());
     }
