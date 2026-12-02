@@ -21,8 +21,8 @@ const MAX_FUTURE_SECONDS: i64 = 15 * 60;
 const DELIVERY_BATCH: usize = 16;
 const DELIVERY_BYTES: usize = 16 * 1024;
 
-const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 14\r\nConnection: close\r\n\r\n";
-const BODY: &[u8] = b"Hello, world!\n";
+const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 38\r\nConnection: close\r\n\r\n";
+const BODY: &[u8] = b"Please use a Nostr client to connect.\n";
 const BAD_REQUEST: &[u8] =
     b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 const UPGRADE_REQUIRED: &[u8] = b"HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -411,7 +411,7 @@ mod tests {
     fn plain_http_responses() {
         let (sent, closed) = respond(b"GET /?x HTTP/1.1\r\nHost: a\r\n\r\n");
         assert!(sent.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(sent.ends_with("\r\n\r\nHello, world!\n"));
+        assert!(sent.ends_with("\r\n\r\nPlease use a Nostr client to connect.\n"));
         assert!(closed);
         let (sent, _) = respond(b"HEAD / HTTP/1.0\r\n\r\n");
         assert!(sent.starts_with("HTTP/1.1 200 OK\r\n") && sent.ends_with("\r\n\r\n"));

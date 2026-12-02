@@ -433,7 +433,7 @@ mod tests {
             net.clients[0].peer.input.len(),
             2 * MESSAGES_PER_PASS * pong.len()
         );
-        assert!(net.clients[1].peer.output.ends_with(b"Hello, world!\n"));
+        assert!(net.clients[1].peer.output.ends_with(b"Please use a Nostr client to connect.\n"));
     }
 
     #[test]

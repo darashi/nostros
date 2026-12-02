@@ -365,7 +365,7 @@ fn listener_accepts_overlapping_http_requests() {
         assert_eq!(response_head(&mut response).unwrap().0, 200);
         let mut body = String::new();
         response.read_to_string(&mut body).unwrap();
-        assert_eq!(body, "Hello, world!\n");
+        assert_eq!(body, "Please use a Nostr client to connect.\n");
     }
 }
 
@@ -375,7 +375,7 @@ fn transport() {
     let mut ws = connect(&guest);
     assert_eq!(
         request(guest.addr, "GET", "/", &[]).unwrap(),
-        (200, b"Hello, world!\n".to_vec())
+        (200, b"Please use a Nostr client to connect.\n".to_vec())
     );
     assert_eq!(
         request(guest.addr, "HEAD", "/", &[]).unwrap(),

@@ -119,7 +119,7 @@
         url="http://${host}:$PORT"
         curl -g -fsS --retry 15 --retry-all-errors --retry-delay 1 --retry-max-time 30 \
           --max-time 3 "$url/" -o body || { cat serial.log; exit 1; }
-        printf 'Hello, world!\n' | cmp - body
+        printf 'Please use a Nostr client to connect.\n' | cmp - body
         test "$(curl -g -sS --max-time 3 -o /dev/null -w '%{http_code}' "$url/missing")" = 404
         touch "$out"
       '';

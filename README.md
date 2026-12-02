@@ -10,7 +10,7 @@ On x86_64 Linux with Nix flakes enabled, run the following command from the repo
 nix run
 ```
 
-QEMU starts with 256 MiB of RAM, serves a DHCP lease from its user-mode network and forwards the host's loopback port 8080 to guest TCP port 80. Clients connect to `ws://127.0.0.1:8080/`. Set `PORT` to use another host port. A plain HTTP GET on the same path returns `Hello, world!` and a newline for health checks. QEMU's user-mode network cannot forward ports over IPv6, so set `NET=passt` to run the guest behind [passt](https://passt.top/) instead. It advertises the prefix fd00::/64 and forwards the same port on `[::1]` as well, so clients can also connect to `ws://[::1]:8080/`.
+QEMU starts with 256 MiB of RAM, serves a DHCP lease from its user-mode network and forwards the host's loopback port 8080 to guest TCP port 80. Clients connect to `ws://127.0.0.1:8080/`. Set `PORT` to use another host port. A plain HTTP GET on the same path returns `Please use a Nostr client to connect.` and a newline, which also serves health checks. QEMU's user-mode network cannot forward ports over IPv6, so set `NET=passt` to run the guest behind [passt](https://passt.top/) instead. It advertises the prefix fd00::/64 and forwards the same port on `[::1]` as well, so clients can also connect to `ws://[::1]:8080/`.
 
 ## Networking
 

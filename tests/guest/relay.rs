@@ -83,7 +83,7 @@ impl Guest {
                 if let Some(status) = guest.process.try_wait().unwrap() {
                     panic!("QEMU exited during startup: {status}");
                 }
-                if matches!(wire::request(addr, "GET", "/", &[]), Ok((200, body)) if body == b"Hello, world!\n")
+                if matches!(wire::request(addr, "GET", "/", &[]), Ok((200, body)) if body == b"Please use a Nostr client to connect.\n")
                 {
                     break;
                 }

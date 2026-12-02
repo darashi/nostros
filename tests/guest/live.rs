@@ -151,7 +151,7 @@ fn live_fanout_to_512_subscribers() {
     assert!(subscribe(&mut readers[0], "live", &[&filter]).is_empty());
     assert_eq!(
         request(guest.addr, "GET", "/", &[]).unwrap(),
-        (200, b"Hello, world!\n".to_vec())
+        (200, b"Please use a Nostr client to connect.\n".to_vec())
     );
 
     publish(&mut writer, &item, Some(true));
