@@ -103,12 +103,9 @@ fn concurrent_requests_each_get_their_whole_history() {
     let history: Vec<_> = (0..200)
         .map(|n| signed(1, base + n, &format!("concurrent {n}")))
         .collect();
-    // Each writer stays within the burst of its command rate limit.
-    for batch in history.chunks(40) {
-        let mut writer = connect(&guest);
-        for event in batch {
-            publish(&mut writer, event, Some(true));
-        }
+    let mut writer = connect(&guest);
+    for event in &history {
+        publish(&mut writer, event, Some(true));
     }
     let ids = |events: &[Event]| -> Vec<_> {
         events

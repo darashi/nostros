@@ -14,8 +14,8 @@ use crate::protocol::{Command, Event, Filter, Rejection};
 
 const MAX_EVENTS: usize = 4096;
 pub(crate) const MAX_RESIDENT_BYTES: usize = 16 * 1024 * 1024;
-const MAX_SUBSCRIPTIONS: usize = 16;
-const MAX_FILTER_BYTES: usize = 128 * 1024;
+const MAX_SUBSCRIPTIONS: usize = 50;
+const MAX_FILTER_BYTES: usize = 1024 * 1024;
 // A filter returns at most this many stored events, with or without its own `limit`.
 const MAX_FILTER_LIMIT: usize = 500;
 const MAX_REPLIES: usize = 512;

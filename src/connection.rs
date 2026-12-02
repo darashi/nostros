@@ -33,39 +33,9 @@ const HEADERS_TOO_LARGE: &[u8] = b"HTTP/1.1 431 Request Header Fields Too Large\
 const UNAVAILABLE: &[u8] =
     b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
-struct RateLimit {
-    credit_ms: u64,
-    updated: u64,
-}
-
-impl RateLimit {
-    // One command per 50 ms, with up to 40 commands of burst capacity.
-    const COST: u64 = 50;
-    const CAPACITY: u64 = 40 * Self::COST;
-
-    fn new(now_ms: u64) -> Self {
-        Self {
-            credit_ms: Self::CAPACITY,
-            updated: now_ms,
-        }
-    }
-
-    fn admit(&mut self, now_ms: u64) -> bool {
-        let elapsed = now_ms.saturating_sub(self.updated);
-        self.credit_ms = (self.credit_ms + elapsed).min(Self::CAPACITY);
-        self.updated = now_ms;
-        if self.credit_ms < Self::COST {
-            return false;
-        }
-        self.credit_ms -= Self::COST;
-        true
-    }
-}
-
 struct Session {
     id: usize,
     frames: Frames,
-    rate: RateLimit,
     next_ping: u64,
     ping_number: u32,
     awaiting_pong: bool,
@@ -130,7 +100,7 @@ impl Connection {
                 let message = session.frames.receive(&mut unread);
                 match message {
                     Ok(Some(Message::Text(text))) => {
-                        let command = protocol::parse(&text, !session.rate.admit(now_ms));
+                        let command = protocol::parse(&text);
                         match command {
                             Ok(Command::Event(event))
                                 if event.created_at > unix_s + MAX_FUTURE_SECONDS =>
@@ -201,7 +171,6 @@ impl Connection {
         self.state = State::Open(Session {
             id,
             frames: Frames::default(),
-            rate: RateLimit::new(now_ms),
             next_ping: now_ms + PING_INTERVAL_MS,
             ping_number: 0,
             awaiting_pong: false,

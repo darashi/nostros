@@ -4,12 +4,12 @@ use core::{fmt::Write, mem::size_of};
 use crate::crypto::{sha256, unhex, verify};
 use crate::json::{self, Parser, quote};
 
-const MAX_FILTERS: usize = 8;
-const MAX_FILTER_VALUES: usize = 256;
-const MAX_REQ_BYTES: usize = 16 * 1024;
-const MAX_TAGS: usize = 256;
-const MAX_TAG_ELEMENTS: usize = 1024;
-const RATE_LIMITED: &str = "rate-limited: slow down before retrying";
+// strfry's defaults, which yabu.me and r.kojira.io run with: maxReqFilterSize, maxEventSize,
+// maxNumTags and maxTagValSize. The WebSocket message limit bounds REQ size and filter values.
+const MAX_FILTERS: usize = 200;
+const MAX_EVENT_BYTES: usize = 64 * 1024;
+const MAX_TAGS: usize = 2000;
+const MAX_TAG_VALUE_BYTES: usize = 1024;
 
 pub enum Command {
     Event(Event),
@@ -148,22 +148,22 @@ fn write_tags(out: &mut String, tags: &[Vec<String>]) {
 
 fn read_tags(p: &mut Parser<'_>) -> json::Result<Vec<Vec<String>>> {
     let mut tags = Vec::new();
-    let mut remaining = MAX_TAG_ELEMENTS;
     p.array(|p| {
         if tags.len() == MAX_TAGS {
             return Err("too many tags");
         }
-        let mut tag = Vec::new();
+        let mut tag: Vec<String> = Vec::new();
         p.array(|p| {
-            if remaining == 0 {
-                return Err("too many tag elements");
-            }
-            remaining -= 1;
             tag.push(p.owned_string()?);
             Ok(())
         })?;
         if tag.is_empty() {
             return Err("empty tag");
+        }
+        // As in strfry, only the value of a single-letter tag is limited.
+        if tag[0].chars().count() == 1 && tag.get(1).is_some_and(|v| v.len() > MAX_TAG_VALUE_BYTES)
+        {
+            return Err("tag value too long");
         }
         tags.push(tag);
         Ok(())
@@ -232,12 +232,10 @@ fn set_once<T>(field: &mut Option<T>, value: T) -> json::Result<()> {
 
 fn read_values<'a, T: Ord>(
     p: &mut Parser<'a>,
-    remaining: &mut usize,
     mut element: impl FnMut(&mut Parser<'a>) -> json::Result<T>,
 ) -> json::Result<Vec<T>> {
     let mut values = Vec::new();
     p.array(|p| {
-        *remaining = remaining.checked_sub(1).ok_or("too many filter values")?;
         values.push(element(p)?);
         Ok(())
     })?;
@@ -249,17 +247,13 @@ fn read_values<'a, T: Ord>(
 impl Filter {
     fn read(raw: &str) -> json::Result<Self> {
         let mut filter = Self::default();
-        let mut remaining = MAX_FILTER_VALUES;
         Parser::new(raw).object(|key, p| match key.as_ref() {
             "since" => set_once(&mut filter.since, p.integer()?),
             "until" => set_once(&mut filter.until, p.integer()?),
             "limit" => set_once(&mut filter.limit, p.integer()?),
-            "kinds" => set_once(
-                &mut filter.kinds,
-                read_values(p, &mut remaining, Parser::integer)?,
-            ),
+            "kinds" => set_once(&mut filter.kinds, read_values(p, Parser::integer)?),
             "ids" | "authors" => {
-                let values = read_values(p, &mut remaining, read_filter_hex)?;
+                let values = read_values(p, read_filter_hex)?;
                 if key == "ids" {
                     set_once(&mut filter.ids, values)
                 } else {
@@ -274,9 +268,9 @@ impl Filter {
                     return Err("invalid or duplicate tag filter");
                 }
                 let values = if matches!(letter, b'e' | b'p') {
-                    read_values(p, &mut remaining, read_filter_hex)?
+                    read_values(p, read_filter_hex)?
                 } else {
-                    read_values(p, &mut remaining, Parser::owned_string)?
+                    read_values(p, Parser::owned_string)?
                 };
                 filter.tags.push((letter, values));
                 Ok(())
@@ -295,7 +289,7 @@ fn read_filter_hex(p: &mut Parser<'_>) -> json::Result<String> {
     Ok(text.into_owned())
 }
 
-// Borrow arguments so malformed and throttled requests can still be correlated.
+// Borrow arguments so malformed and oversized requests can still be correlated.
 // One extra filter distinguishes an oversized request without storing its tail.
 struct Envelope<'a> {
     command: Cow<'a, str>,
@@ -352,7 +346,7 @@ fn rejected_event(raw: Option<&str>, reason: &'static str) -> Rejection {
     )
 }
 
-pub fn parse(input: &str, rate_limited: bool) -> Result<Command, Rejection> {
+pub fn parse(input: &str) -> Result<Command, Rejection> {
     let Envelope {
         command,
         argument,
@@ -362,12 +356,12 @@ pub fn parse(input: &str, rate_limited: bool) -> Result<Command, Rejection> {
     match command.as_ref() {
         "EVENT" => {
             let invalid = "invalid: expected a NIP-01 event object";
-            if rate_limited {
-                return Err(rejected_event(argument, RATE_LIMITED));
-            }
             let Some(raw) = argument.filter(|r| rest.is_empty() && r.starts_with('{')) else {
                 return Err(rejected_event(argument, invalid));
             };
+            if raw.len() > MAX_EVENT_BYTES {
+                return Err(rejected_event(Some(raw), "invalid: event exceeds 64 KiB"));
+            }
             let event: Event = Event::read(raw).map_err(|_| rejected_event(Some(raw), invalid))?;
             if let Err(reason) = event.verify() {
                 let id = if event.id.len() <= 64 {
@@ -399,14 +393,8 @@ pub fn parse(input: &str, rate_limited: bool) -> Result<Command, Rejection> {
                     Err(Rejection::Notice("invalid: unexpected CLOSE arguments"))
                 };
             }
-            if rate_limited {
-                return Err(Rejection::Req(id, RATE_LIMITED));
-            }
-            if rest.is_empty() || rest.len() > MAX_FILTERS || input.len() > MAX_REQ_BYTES {
-                return Err(Rejection::Req(
-                    id,
-                    "invalid: expected 1 to 8 filters within 16 KiB",
-                ));
+            if rest.is_empty() || rest.len() > MAX_FILTERS {
+                return Err(Rejection::Req(id, "invalid: expected 1 to 200 filters"));
             }
             let filters = rest
                 .into_iter()
@@ -434,7 +422,7 @@ mod tests {
         let input = format!(
             r#"["EVENT",{{"id":"{id}","pubkey":"{author}","created_at":-1,"kind":0,"tags":[],"content":"{{}}","sig":"{sig}","unsigned":"outside the signed payload"}}]"#
         );
-        let Ok(Command::Event(mut checked)) = parse(&input, false) else {
+        let Ok(Command::Event(mut checked)) = parse(&input) else {
             panic!("Expected a valid signed kind 0 event");
         };
         assert_eq!(checked.id, id);
@@ -450,13 +438,10 @@ mod tests {
         }
 
         let positional = format!(r#"["EVENT",["{id}","{author}",-1,0,[],"{{}}","{sig}"]]"#);
-        assert!(matches!(
-            parse(&positional, false),
-            Err(Rejection::Event(_, _))
-        ));
+        assert!(matches!(parse(&positional), Err(Rejection::Event(_, _))));
 
         let ambiguous = input.replace("\"kind\":0", "\"kind\":1,\"kind\":0");
-        assert!(matches!(parse(&ambiguous, false), Err(Rejection::Event(value, _)) if value == id));
+        assert!(matches!(parse(&ambiguous), Err(Rejection::Event(value, _)) if value == id));
     }
 
     #[test]
@@ -473,44 +458,41 @@ mod tests {
             r#"{"unknown":[]}"#,
         ] {
             let message = format!(r#"["REQ","test",{filter}]"#);
-            assert!(matches!(parse(&message, false), Err(Rejection::Req(id,_)) if id == "test"));
+            assert!(matches!(parse(&message), Err(Rejection::Req(id,_)) if id == "test"));
         }
-        let message = format!(
-            r#"["REQ","s",{{"kinds":[{}1]}}]"#,
-            "1,".repeat(MAX_FILTER_VALUES)
-        );
-        assert!(matches!(parse(&message, false), Err(Rejection::Req(_, _))));
+        let filters = |n| vec!["{}"; n].join(",");
+        let message = format!(r#"["REQ","s",{}]"#, filters(MAX_FILTERS));
+        assert!(matches!(parse(&message), Ok(Command::Req(_, f)) if f.len() == MAX_FILTERS));
+        let message = format!(r#"["REQ","s",{}]"#, filters(MAX_FILTERS + 1));
+        assert!(matches!(parse(&message), Err(Rejection::Req(id, _)) if id == "s"));
     }
 
     #[test]
-    fn tag_and_filter_limits_apply_before_retaining_elements() {
+    fn tag_limits_follow_strfry() {
         let tag_list = |n| format!("[{}]", vec![r#"["v"]"#; n].join(","));
-        let tag_items = |n| format!("[[{}]]", vec![r#""v""#; n].join(","));
         assert!(read_tags(&mut Parser::new(&tag_list(MAX_TAGS))).is_ok());
         assert!(read_tags(&mut Parser::new(&tag_list(MAX_TAGS + 1))).is_err());
-        assert!(read_tags(&mut Parser::new(&tag_items(MAX_TAG_ELEMENTS))).is_ok());
-        assert!(read_tags(&mut Parser::new(&tag_items(MAX_TAG_ELEMENTS + 1))).is_err());
         assert!(read_tags(&mut Parser::new("[[]]")).is_err());
-
-        let kinds = vec!["1"; MAX_FILTER_VALUES].join(",");
-        let filter = format!(r#"{{"kinds":[{kinds}]}}"#);
-        assert_eq!(Filter::read(&filter).unwrap().kinds, Some(vec![1]));
-        let filter = format!(r##"{{"kinds":[{kinds}],"#t":["v"]}}"##);
-        assert!(Filter::read(&filter).is_err());
+        let tag = |name: &str, n| format!(r#"[["{name}","{}"]]"#, "v".repeat(n));
+        assert!(read_tags(&mut Parser::new(&tag("t", MAX_TAG_VALUE_BYTES))).is_ok());
+        assert!(read_tags(&mut Parser::new(&tag("t", MAX_TAG_VALUE_BYTES + 1))).is_err());
+        assert!(read_tags(&mut Parser::new(&tag("alt", MAX_TAG_VALUE_BYTES + 1))).is_ok());
     }
 
     #[test]
-    fn throttled_clients_can_close_and_receive_correlated_rejections() {
-        assert!(matches!(parse(r#"["EVENT",{"id":"abc"}]"#, true),
-                         Err(Rejection::Event(id, RATE_LIMITED)) if id == "abc"));
-        assert!(
-            matches!(parse(r#"["REQ","s",{}]"#, true), Err(Rejection::Req(id, RATE_LIMITED)) if id == "s")
-        );
+    fn oversized_events_get_correlated_rejections() {
+        let content = "x".repeat(MAX_EVENT_BYTES);
+        let message = format!(r#"["EVENT",{{"id":"abc","content":"{content}"}}]"#);
+        assert!(matches!(parse(&message), Err(Rejection::Event(id, _)) if id == "abc"));
+    }
+
+    #[test]
+    fn long_subscription_ids_are_rejected() {
         let id = "雪".repeat(64);
         let close = format!(r#"["CLOSE","{id}"]"#);
-        assert!(matches!(parse(&close, true), Ok(Command::Close(actual)) if actual == id));
+        assert!(matches!(parse(&close), Ok(Command::Close(actual)) if actual == id));
         let long = format!(r#"["REQ","{id}雪",{{}}]"#);
-        assert!(matches!(parse(&long, false), Err(Rejection::Req(_, _))));
+        assert!(matches!(parse(&long), Err(Rejection::Req(_, _))));
     }
 
     #[test]
@@ -545,7 +527,7 @@ mod tests {
             .lines()
             .next()
             .unwrap();
-        let Ok(Command::Event(mut event)) = parse(signed, false) else {
+        let Ok(Command::Event(mut event)) = parse(signed) else {
             panic!("expected a signed event");
         };
         measure("event/verify", || black_box(&event).verify().unwrap());
@@ -566,12 +548,9 @@ mod tests {
             });
         }
         measure("req/parse", || {
-            parse(
-                black_box(r#"["REQ","notes",{"kinds":[1,7],"limit":25}]"#),
-                false,
-            )
-            .ok()
-            .unwrap()
+            parse(black_box(r#"["REQ","notes",{"kinds":[1,7],"limit":25}]"#))
+                .ok()
+                .unwrap()
         });
         for (size, chunk_size) in [(31, 64), (65_535, 65_550), (65_535, 1024)] {
             let wire = client_frame(0x81, &vec![b'x'; size]);

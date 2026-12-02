@@ -204,9 +204,11 @@ pub(crate) fn reserved() -> bool {
 
 /// Leave working space for parsing a maximum-size message, serializing its replies,
 /// and releasing sessions. A contiguous block also accounts for heap fragmentation.
+/// A 256 KiB REQ of one-letter tag values parses into 64 Ki strings, about 5 MiB with
+/// their vector's growth.
 #[cfg(not(test))]
 pub(crate) fn under_pressure() -> bool {
-    !HEAP.has_free_block(2 * 1024 * 1024)
+    !HEAP.has_free_block(8 * 1024 * 1024)
 }
 
 /// Bytes in allocated blocks of the relay heap.

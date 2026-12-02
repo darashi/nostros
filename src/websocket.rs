@@ -5,7 +5,7 @@ use core::net::Ipv6Addr;
 
 use crate::crypto::sha1;
 
-const MAX_MESSAGE: usize = 64 * 1024;
+const MAX_MESSAGE: usize = 256 * 1024;
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 fn base64(data: &[u8]) -> String {

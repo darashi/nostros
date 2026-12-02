@@ -418,7 +418,7 @@ fn transport() {
 
     for (opcode, payload, code) in [
         (2, b"binary".to_vec(), 1003),
-        (1, vec![b'x'; 64 * 1024 + 1], 1009),
+        (1, vec![b'x'; 256 * 1024 + 1], 1009),
     ] {
         let mut ws = connect(&guest);
         ws.send_frame(opcode, true, &payload);

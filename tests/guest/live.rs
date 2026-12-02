@@ -113,7 +113,7 @@ fn subscription_capacity() {
     let guest = Guest::boot();
     let mut ws = connect(&guest);
     let filters = [r#"{"limit":0}"#];
-    for index in 0..16 {
+    for index in 0..50 {
         assert!(subscribe(&mut ws, &index.to_string(), &filters).is_empty());
     }
     send(&mut ws, r#"["REQ","extra",{"limit":0}]"#);

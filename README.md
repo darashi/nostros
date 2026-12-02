@@ -46,22 +46,24 @@ Each history query walks events from newest to oldest, applies each filter's own
 
 ## Operating limits
 
+The protocol limits follow yabu.me and r.kojira.io, two strfry relays for Japanese users. Where their published values differ, the relay takes the smaller one. Limits they do not publish use strfry's defaults.
+
 | Resource | Limit |
 | --- | --- |
 | TCP connections and WebSocket sessions | Limited by available guest memory |
-| Incoming WebSocket message | 64 KiB of UTF-8 JSON text |
-| Commands per connection | 20 per second with a burst of 40 |
-| Subscriptions | 16 per connection |
-| Filters | 8 per request, 16 KiB per request, 256 list entries per filter |
-| Resident filters | 128 KiB per connection |
+| Incoming WebSocket message | 256 KiB of UTF-8 JSON text |
+| Event | 64 KiB of JSON |
+| Subscriptions | 50 per connection |
+| Filters | 200 per request |
+| Resident filters | 1 MiB per connection |
 | History per filter | 500 newest matching events; a larger `limit` is lowered to 500 |
-| Event tags | 256 tags, 1024 strings across tags |
+| Event tags | 2000 tags; a single-letter tag's value up to 1024 bytes |
 | Retained events | 4096 events and a 16 MiB budget including estimated index costs and pinned events |
 | Outgoing queue | 512 messages and 2 MiB per connection |
 
 History enters the outgoing queue a page at a time as the client reads, so a long replay holds only a queue's worth of events awaiting delivery. Each query returns every matching retained event up to each filter's `limit`, however many other queries on the connection are still replaying; those queries take turns at the room in the queue. A filter without `limit` returns at most the 500 newest matching retained events, and a larger `limit` is lowered to 500, as strfry does with its default `maxFilterLimit`. A request with several filters can return more, since each filter has its own cap and each event is sent once. The relay keeps 32 messages and 128 KiB of the queue free for live traffic. If a live reader exhausts its outgoing queue, the relay closes that connection so the client can resubscribe and request missed history.
 
-One lwIP listener serves port 80 over both IP families. Its accept callback hands each new connection to the relay. lwIP allocates TCP connection state and segment descriptors from the Unikraft heap as needed. The relay allocates WebSocket session state from its 96 MiB Rust heap when a client upgrades. Capacity depends on the subscriptions and data queued for each client. If the Rust heap has no free contiguous 2 MiB block for processing messages, the relay stops admitting connections and can close clients that need to process input or deliver queued replies. It resumes accepting connections once enough memory is free.
+One lwIP listener serves port 80 over both IP families. Its accept callback hands each new connection to the relay. lwIP allocates TCP connection state and segment descriptors from the Unikraft heap as needed. The relay allocates WebSocket session state from its 96 MiB Rust heap when a client upgrades. Capacity depends on the subscriptions and data queued for each client. If the Rust heap has no free contiguous 8 MiB block for processing messages, the relay stops admitting connections and can close clients that need to process input or deliver queued replies. It resumes accepting connections once enough memory is free.
 
 The console prints a status line every minute. It reports the uptime, open TCP connections, WebSocket sessions and subscriptions, the retained events and their share of the 16 MiB budget, events accepted and rejected since boot, and Rust heap use. The line ends with `low on memory` while the relay is refusing new connections.
 
