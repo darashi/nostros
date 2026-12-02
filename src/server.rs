@@ -105,10 +105,10 @@ impl Drop for Peer {
 
 /// lwIP delivers established connections here while net_step holds its exclusive context.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn relay_accepted(context: *mut c_void, peer: *mut c_void) {
+unsafe extern "C" fn relay_accepted(context: *mut c_void, peer: *mut c_void) -> c_int {
     // SAFETY: main passes its Net to net_step for the duration of this synchronous callback.
     let net = unsafe { &mut *context.cast::<Net<Peer>>() };
-    net.accept(Peer(peer), monotonic_ns() / 1_000_000);
+    c_int::from(net.accept(Peer(peer), monotonic_ns() / 1_000_000))
 }
 
 fn log(message: &[u8]) {

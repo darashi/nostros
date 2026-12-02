@@ -3,6 +3,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::os::fd::FromRawFd;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -13,7 +14,6 @@ use crate::fixture::{Event, array, quoted, string};
 #[derive(Debug)]
 pub struct Ws {
     socket: BufReader<TcpStream>,
-    random: File,
 }
 
 impl Ws {
@@ -32,7 +32,8 @@ impl Ws {
             }
         }
         let mut mask = [0; 4];
-        self.random.read_exact(&mut mask).unwrap();
+        static RANDOM: LazyLock<File> = LazyLock::new(|| File::open("/dev/urandom").unwrap());
+        (&*RANDOM).read_exact(&mut mask).unwrap();
         frame.extend(mask);
         frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
         self.socket.get_mut().write_all(&frame).unwrap();
@@ -149,30 +150,23 @@ fn tcp_with_receive_buffer(addr: SocketAddr, bytes: i32) -> io::Result<TcpStream
     Ok(stream)
 }
 
-pub fn try_connect(guest: &Guest) -> Result<Ws, u16> {
-    handshake(
-        guest.addr,
-        tcp(guest.addr, Duration::from_secs(10)).unwrap(),
-    )
-}
-
 /// Connects to the relay at `addr`, such as a guest's IPv6 forward.
 pub fn connect_to(addr: SocketAddr) -> Ws {
     let stream = tcp(addr, Duration::from_secs(10)).unwrap();
-    handshake(addr, stream).expect("WebSocket handshake failed")
+    handshake(addr, stream)
 }
 
 pub fn connect(guest: &Guest) -> Ws {
-    try_connect(guest).expect("WebSocket handshake failed")
+    connect_to(guest.addr)
 }
 
 /// Connects with a receive buffer of `bytes`, which keeps the client's TCP window small.
 pub fn connect_with_receive_buffer(guest: &Guest, bytes: i32) -> Ws {
     let stream = tcp_with_receive_buffer(guest.addr, bytes).unwrap();
-    handshake(guest.addr, stream).expect("WebSocket handshake failed")
+    handshake(guest.addr, stream)
 }
 
-fn handshake(addr: SocketAddr, stream: TcpStream) -> Result<Ws, u16> {
+fn handshake(addr: SocketAddr, stream: TcpStream) -> Ws {
     // Fixed challenge/response pairs verify the upgrade independently of the guest's hash code.
     const CHALLENGES: [(&str, &str); 2] = [
         ("dGhlIHNhbXBsZSBub25jZQ==", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
@@ -183,9 +177,7 @@ fn handshake(addr: SocketAddr, stream: TcpStream) -> Result<Ws, u16> {
     let mut socket = BufReader::new(stream);
     write!(socket.get_mut(), "GET / HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n", addr).unwrap();
     let (status, headers) = response_head(&mut socket).unwrap();
-    if status != 101 {
-        return Err(status);
-    }
+    assert_eq!(status, 101, "WebSocket upgrade failed");
     assert!(headers["upgrade"].eq_ignore_ascii_case("websocket"));
     assert!(
         headers["connection"]
@@ -193,10 +185,7 @@ fn handshake(addr: SocketAddr, stream: TcpStream) -> Result<Ws, u16> {
             .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
     );
     assert_eq!(headers["sec-websocket-accept"], accept);
-    Ok(Ws {
-        socket,
-        random: File::open("/dev/urandom").unwrap(),
-    })
+    Ws { socket }
 }
 
 pub fn send(ws: &mut Ws, text: &str) {
@@ -360,7 +349,7 @@ fn listener_accepts_overlapping_http_requests() {
     let mut clients: Vec<_> = [guest.addr, guest.addr6.unwrap()]
         .into_iter()
         .cycle()
-        .take(64)
+        .take(128)
         .map(|addr| {
             let mut client = tcp(addr, Duration::from_secs(10)).unwrap();
             client.write_all(b"GET / HTTP/1.1\r\n").unwrap();

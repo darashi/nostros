@@ -58,6 +58,10 @@ impl<T: Transport> Client<T> {
                     break;
                 }
                 Input::Bytes(input) if !self.connection.is_closed() => {
+                    // Parsing and dispatching the next message needs temporary allocations.
+                    if crate::heap::under_pressure() {
+                        return None;
+                    }
                     let used = self.connection.receive(relay, input, now_ms, unix_s);
                     if used == 0 {
                         break;
@@ -99,12 +103,16 @@ impl<T: Transport> Net<T> {
         }
     }
 
-    pub fn accept(&mut self, peer: T, now_ms: u64) {
+    pub fn accept(&mut self, peer: T, now_ms: u64) -> bool {
+        if crate::heap::under_pressure() || self.clients.try_reserve(1).is_err() {
+            return false;
+        }
         self.clients.push(Client {
             peer,
             connection: Connection::new(now_ms),
             drain_deadline: None,
         });
+        true
     }
 
     /// Gives each live peer a turn and returns the earliest monotonic application deadline.
@@ -127,6 +135,15 @@ impl<T: Transport> Net<T> {
             };
             earliest = Some(earliest.map_or(deadline, |at| at.min(deadline)));
         }
+        if self.clients.len() < self.clients.capacity() / 2 && crate::heap::under_pressure() {
+            // Reclaim the high-water allocation after a burst. A failed move leaves every
+            // connection in place and can be retried as more peers leave.
+            let mut compact = Vec::new();
+            if compact.try_reserve_exact(self.clients.len()).is_ok() {
+                compact.append(&mut self.clients);
+                self.clients = compact;
+            }
+        }
         earliest
     }
 }
@@ -135,7 +152,6 @@ impl<T: Transport> Net<T> {
 mod tests {
     use super::*;
     use crate::protocol::{Command, Event};
-    use crate::relay::MAX_SESSIONS;
     use alloc::{format, string::String};
     const UPGRADE: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
 
@@ -279,7 +295,7 @@ mod tests {
         assert_eq!(net.service(129_999, NOW), Some(130_000));
         net.service(130_000, NOW);
         assert!(net.clients.is_empty());
-        assert!((0..MAX_SESSIONS).all(|_| net.relay.connect().is_some()));
+        assert_eq!(net.relay.session_count(), 0);
     }
 
     #[test]
@@ -372,6 +388,6 @@ mod tests {
         net.clients[0].peer.reset = true;
         net.service(6, NOW);
         assert!(net.clients.is_empty());
-        assert!((0..MAX_SESSIONS).all(|_| net.relay.connect().is_some()));
+        assert_eq!(net.relay.session_count(), 0);
     }
 }

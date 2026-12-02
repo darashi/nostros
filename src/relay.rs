@@ -12,7 +12,6 @@ use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use crate::json::quote;
 use crate::protocol::{Command, Event, Filter, Rejection};
 
-pub const MAX_SESSIONS: usize = 32;
 const MAX_EVENTS: usize = 4096;
 const MAX_RESIDENT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SUBSCRIPTIONS: usize = 16;
@@ -328,6 +327,12 @@ impl Store {
 
 pub struct Reply(Message);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeliveryError {
+    QueueFull,
+    Overloaded,
+}
+
 enum Message {
     Event(Arc<str>, Arc<Stored>),
     Eose(Arc<str>),
@@ -440,7 +445,7 @@ struct Session {
     queued_bytes: usize,
     // The replaying subscription served last, so the next refill starts after it.
     rotation: Option<Arc<str>>,
-    failed: bool,
+    failure: Option<DeliveryError>,
 }
 
 impl Session {
@@ -459,20 +464,60 @@ impl Session {
     }
 
     fn enqueue(&mut self, message: Message) {
-        if self.failed {
+        if self.failure.is_some() {
             return;
         }
         let reply = Reply(message);
         if self.queue.len() >= MAX_REPLIES || self.queued_bytes + reply.bytes() > MAX_REPLY_BYTES {
             // A silent gap would invalidate every live subscription on this connection.
-            *self = Self {
-                failed: true,
-                ..Self::default()
-            };
+            self.fail(DeliveryError::QueueFull);
+            return;
+        }
+        if self.queue.len() == self.queue.capacity()
+            && (crate::heap::under_pressure() || self.queue.try_reserve(1).is_err())
+        {
+            self.fail(DeliveryError::Overloaded);
             return;
         }
         self.queued_bytes += reply.bytes();
         self.queue.push_back(reply);
+    }
+
+    fn fail(&mut self, error: DeliveryError) {
+        *self = Self {
+            failure: Some(error),
+            ..Self::default()
+        };
+    }
+
+    fn next(
+        &mut self,
+        store: &Store,
+        under_pressure: bool,
+    ) -> Result<Option<Reply>, DeliveryError> {
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
+        if under_pressure {
+            if self.queue.is_empty()
+                && !self
+                    .subscriptions
+                    .values()
+                    .any(|sub| matches!(sub.phase, Phase::Replaying(_)))
+            {
+                // Free the queue's old backing store and preserve idle live subscriptions.
+                self.queue = VecDeque::new();
+                return Ok(None);
+            }
+            self.fail(DeliveryError::Overloaded);
+            return Err(DeliveryError::Overloaded);
+        }
+        self.refill(store, false);
+        let next = self.queue.pop_front();
+        if let Some(reply) = &next {
+            self.queued_bytes -= reply.bytes();
+        }
+        Ok(next)
     }
 
     // Queues history pages round-robin across replaying subscriptions, each
@@ -480,7 +525,7 @@ impl Session {
     // reserve. Unless `eager`, this waits until the queue is half drained, so
     // pages stay large.
     fn refill(&mut self, store: &Store, eager: bool) {
-        if self.failed
+        if self.failure.is_some()
             || !eager
                 && (self.queue.len() * 2 > REPLAY_REPLIES || self.queued_bytes * 2 > REPLAY_BYTES)
         {
@@ -572,7 +617,7 @@ impl Relay {
     }
 
     pub fn connect(&mut self) -> Option<usize> {
-        if self.sessions.len() >= MAX_SESSIONS {
+        if crate::heap::under_pressure() {
             return None;
         }
         while self.sessions.contains_key(&self.next_session) {
@@ -588,14 +633,14 @@ impl Relay {
         self.sessions.remove(&id);
     }
 
-    pub fn next(&mut self, id: usize) -> Result<Option<Reply>, ()> {
-        let session = self.sessions.get_mut(&id).filter(|s| !s.failed).ok_or(())?;
-        session.refill(&self.store, false);
-        let next = session.queue.pop_front();
-        if let Some(reply) = &next {
-            session.queued_bytes -= reply.bytes();
-        }
-        Ok(next)
+    #[cfg(test)]
+    pub fn session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    pub fn next(&mut self, id: usize) -> Result<Option<Reply>, DeliveryError> {
+        let session = self.sessions.get_mut(&id).ok_or(DeliveryError::QueueFull)?;
+        session.next(&self.store, crate::heap::under_pressure())
     }
 
     pub fn reject(&mut self, id: usize, error: Rejection) {
@@ -614,7 +659,7 @@ impl Relay {
     }
 
     pub fn handle(&mut self, id: usize, command: Command) {
-        let Some(session) = self.sessions.get_mut(&id).filter(|s| !s.failed) else {
+        let Some(session) = self.sessions.get_mut(&id).filter(|s| s.failure.is_none()) else {
             return;
         };
         match command {
@@ -673,7 +718,7 @@ impl Relay {
                     .unwrap()
                     .enqueue(Message::Ok(event_id, accepted, reason));
                 if let Ok(Some(row)) = outcome {
-                    for session in self.sessions.values_mut().filter(|s| !s.failed) {
+                    for session in self.sessions.values_mut().filter(|s| s.failure.is_none()) {
                         let matching: Vec<_> = session
                             .subscriptions
                             .iter()
@@ -1206,6 +1251,36 @@ mod tests {
         assert!(relay.next(reader).unwrap().is_none());
         assert_eq!(relay.sessions[&reader].queued_bytes, 0);
         assert_eq!(relay.sessions[&reader].filter_bytes, 0);
+    }
+
+    #[test]
+    fn memory_pressure_releases_backlogs_and_preserves_idle_subscriptions() {
+        let mut relay = Relay::new();
+        let reader = relay.connect().unwrap();
+        relay.handle(reader, Command::Req("live".into(), vec![Filter::default()]));
+        assert!(matches!(
+            relay.next(reader).unwrap().unwrap().0,
+            Message::Eose(_)
+        ));
+        let session = relay.sessions.get_mut(&reader).unwrap();
+        assert!(session.queue.capacity() > 0);
+        assert!(session.next(&relay.store, true).unwrap().is_none());
+        assert_eq!(session.queue.capacity(), 0);
+        assert!(session.subscriptions.contains_key("live"));
+
+        let writer = relay.connect().unwrap();
+        relay.handle(writer, Command::Event(event(1, 20001)));
+        let session = relay.sessions.get_mut(&reader).unwrap();
+        assert!(matches!(
+            session.next(&relay.store, true),
+            Err(DeliveryError::Overloaded)
+        ));
+        assert!(session.subscriptions.is_empty() && session.queue.is_empty());
+        assert_eq!(relay.budget.as_ref().unwrap().load(Relaxed), 0);
+        assert!(matches!(
+            relay.next(writer).unwrap().unwrap().0,
+            Message::Ok(_, true, _)
+        ));
     }
 
     #[test]

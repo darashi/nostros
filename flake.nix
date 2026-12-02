@@ -43,6 +43,7 @@
           tar -xzf ${lwipArchive} -C lwip --strip-components=1
           patch -d lwip -p1 < ${./patches/lwip-nd6-unicast-prefix.patch}
           patch -d lwip -p1 < ${./patches/lwip-nd6-static-neighbor-source.patch}
+          patch -d lwip -p1 < ${./patches/lwip-tcp-heap.patch}
           patchShebangs support
         '';
         buildPhase = ''

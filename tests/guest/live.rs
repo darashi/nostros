@@ -1,11 +1,11 @@
 use std::collections::HashSet;
 
-use crate::Guest;
 use crate::fixture::{event, quoted};
 use crate::wire::{
-    Reply, assert_reason, close, connect, fragment, publish, receive, request, send, subscribe,
-    try_connect,
+    Reply, assert_reason, close, connect, connect_to, fragment, publish, receive, request, send,
+    subscribe,
 };
+use crate::{AUTOCONFIGURED, Guest};
 
 #[test]
 fn live_subscriptions() {
@@ -129,16 +129,26 @@ fn subscription_capacity() {
 }
 
 #[test]
-fn live_fanout_at_connection_capacity() {
-    let guest = Guest::boot();
+fn live_fanout_to_512_subscribers() {
+    let guest = Guest::boot_dual_stack(AUTOCONFIGURED, "");
     let item = event("fanout");
     let mut writer = connect(&guest);
-    let mut readers: Vec<_> = (0..31).map(|_| connect(&guest)).collect();
     let filter = item.id_filter();
-    for reader in &mut readers {
-        assert!(subscribe(reader, "live", &[&filter]).is_empty());
-    }
-    assert_eq!(try_connect(&guest).unwrap_err(), 503);
+    let mut readers: Vec<_> = [guest.addr, guest.addr6.unwrap()]
+        .into_iter()
+        .cycle()
+        .take(512)
+        .map(|addr| {
+            let mut reader = connect_to(addr);
+            assert!(subscribe(&mut reader, "live", &[&filter]).is_empty());
+            reader
+        })
+        .collect();
+
+    // Replacing one of the earlier sessions must preserve the later subscriptions.
+    close(&mut readers[0]);
+    readers[0] = connect(&guest);
+    assert!(subscribe(&mut readers[0], "live", &[&filter]).is_empty());
     assert_eq!(
         request(guest.addr, "GET", "/", &[]).unwrap(),
         (200, b"Hello, world!\n".to_vec())
@@ -148,7 +158,4 @@ fn live_fanout_at_connection_capacity() {
     for reader in &mut readers {
         assert_eq!(receive(reader), Reply::Event("live".into(), item.clone()));
     }
-    close(&mut readers.pop().unwrap());
-    let mut replacement = connect(&guest);
-    assert!(subscribe(&mut replacement, "live", &[&filter]).is_empty());
 }

@@ -104,6 +104,20 @@ impl<const N: usize> Heap<N> {
             trees,
         });
     }
+
+    /// Checks the two buddy-tree roots without allocating or walking the arena.
+    fn has_free_block(&self, bytes: usize) -> bool {
+        debug_assert!(bytes >= MIN_BLOCK && bytes.is_power_of_two());
+        let guard = self.region.lock();
+        let Some(region) = guard.as_ref() else {
+            return false;
+        };
+        let (first, second) = region.trees.split_at(2 * Self::FIRST / MIN_BLOCK);
+        let wanted = (bytes / MIN_BLOCK).ilog2() as u8 + 1;
+        [first, second]
+            .iter()
+            .any(|tree| available(tree[1], tree.len().ilog2() as u8) >= wanted)
+    }
 }
 
 // SAFETY: alloc rounds each layout to a sufficiently large, aligned block.
@@ -181,6 +195,18 @@ static RESERVE: extern "C" fn() = reserve;
 #[cfg(not(test))]
 pub(crate) fn reserved() -> bool {
     HEAP.region.lock().is_some()
+}
+
+/// Leave working space for parsing a maximum-size message, serializing its replies,
+/// and releasing sessions. A contiguous block also accounts for heap fragmentation.
+#[cfg(not(test))]
+pub(crate) fn under_pressure() -> bool {
+    !HEAP.has_free_block(2 * 1024 * 1024)
+}
+
+#[cfg(test)]
+pub(crate) fn under_pressure() -> bool {
+    false // Unit tests use the host allocator.
 }
 
 #[cfg(test)]
@@ -265,6 +291,7 @@ mod tests {
                 blocks.push(p);
             }
             assert!(heap.alloc(small).is_null());
+            assert!(!heap.has_free_block(MIN_BLOCK));
             for i in (0..blocks.len())
                 .step_by(2)
                 .chain((1..blocks.len()).step_by(2))
@@ -275,12 +302,15 @@ mod tests {
             let first = Layout::from_size_align(32768, ALIGN).unwrap();
             let second = Layout::from_size_align(4097, 8192).unwrap();
             let a = heap.alloc(first);
+            assert!(!heap.has_free_block(32768));
+            assert!(heap.has_free_block(16384));
             let b = heap.alloc(second);
             assert!(!a.is_null() && a.addr().is_multiple_of(ALIGN));
             assert!(!b.is_null() && b.addr().is_multiple_of(8192));
             assert!(heap.alloc(small).is_null());
             heap.dealloc(b, second);
             heap.dealloc(a, first);
+            assert!(heap.has_free_block(32768));
         }
         assert!(trees_empty(heap));
     }

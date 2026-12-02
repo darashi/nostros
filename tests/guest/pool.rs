@@ -5,7 +5,7 @@ use crate::Guest;
 use crate::fixture::signed;
 use crate::wire::{
     Reply, connect, connect_with_receive_buffer, publish, receive, receive_until_close, request,
-    send, subscribe, try_connect,
+    send, subscribe,
 };
 
 #[test]
@@ -75,16 +75,16 @@ fn reader_that_falls_behind_live_events_is_closed() {
     let mut publisher = connect(&guest);
     let mut subscriber = connect(&guest);
     let subs: Vec<_> = (0..8).map(|n| format!("live-{n}")).collect();
+    let filter = r#"{"kinds":[20001],"limit":0}"#;
     for sub in &subs {
-        let filter = r#"{"kinds":[20001],"limit":0}"#;
         assert!(subscribe(&mut subscriber, sub, &[filter]).is_empty());
     }
-    let _idle: Vec<_> = (0..30).map(|_| connect(&guest)).collect();
-    assert_eq!(try_connect(&guest).unwrap_err(), 503);
+    let mut reader = connect(&guest);
+    assert!(subscribe(&mut reader, "live", &[filter]).is_empty());
 
     // The subscriber stops reading. Each event queues eight copies of about 48 KB for it, so its
     // 2 MiB delivery queue overflows a few events after the transport buffers fill up. Publishing
-    // goes on for four seconds, and the publisher's own replies keep arriving meanwhile.
+    // goes on for four seconds, and the other subscriber keeps receiving every event.
     let events: Vec<_> = (0..40)
         .map(|n| {
             signed(
@@ -96,6 +96,10 @@ fn reader_that_falls_behind_live_events_is_closed() {
         .collect();
     for event in &events {
         publish(&mut publisher, event, Some(true));
+        assert_eq!(
+            receive(&mut reader),
+            Reply::Event("live".into(), event.clone())
+        );
         thread::sleep(Duration::from_millis(100));
     }
 
@@ -110,6 +114,5 @@ fn reader_that_falls_behind_live_events_is_closed() {
         };
         assert!(subs.contains(&sub) && events.contains(&event), "{sub}");
     }
-    // Its session is free again.
     assert!(subscribe(&mut connect(&guest), "after", &[r#"{"ids":[]}"#]).is_empty());
 }

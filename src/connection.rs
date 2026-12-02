@@ -9,7 +9,7 @@ use core::mem;
 
 use crate::{
     protocol::{self, Command, Rejection},
-    relay::Relay,
+    relay::{DeliveryError, Relay},
     websocket::{self, Frames, HandshakeError, Message, ProtocolError, frame},
 };
 
@@ -213,6 +213,12 @@ impl Connection {
     /// Bytes ready to send. Once those are drained, the next call adds any pending ping and pong
     /// and pulls a bounded batch of replies from the relay.
     pub fn output(&mut self, relay: &mut Relay) -> &[u8] {
+        if self.output.is_empty()
+            && self.output.capacity() >= DELIVERY_BYTES
+            && crate::heap::under_pressure()
+        {
+            self.output = Vec::new();
+        }
         if let (false, true, State::Open(session)) =
             (self.closed, self.output.is_empty(), &mut self.state)
         {
@@ -231,8 +237,16 @@ impl Connection {
                             .extend_from_slice(&frame(1, reply.to_json().as_bytes()));
                     }
                     Ok(None) => break,
-                    Err(()) => {
-                        self.close(&ProtocolError::new(1008, "Delivery queue full").close_frame());
+                    Err(error) => {
+                        let error = match error {
+                            DeliveryError::QueueFull => {
+                                ProtocolError::new(1008, "Delivery queue full")
+                            }
+                            DeliveryError::Overloaded => {
+                                ProtocolError::new(1013, "Relay overloaded")
+                            }
+                        };
+                        self.close(&error.close_frame());
                         break;
                     }
                 }
@@ -470,17 +484,14 @@ mod tests {
     }
 
     #[test]
-    fn session_limit_and_release() {
+    fn overlapping_upgrades_release_their_sessions() {
         let mut relay = Relay::new();
-        let mut sessions: Vec<_> = (0..crate::relay::MAX_SESSIONS)
-            .map(|_| open(&mut relay, 0))
-            .collect();
-        let mut refused = Connection::new(0);
-        let sent = feed(&mut refused, &mut relay, UPGRADE, 0);
-        assert!(sent.starts_with(b"HTTP/1.1 503 ") && refused.is_closed());
-        refused.release(&mut relay);
-        sessions.pop().unwrap().release(&mut relay);
-        open(&mut relay, 0);
+        let sessions: Vec<_> = (0..1024).map(|_| open(&mut relay, 0)).collect();
+        assert_eq!(relay.session_count(), sessions.len());
+        for connection in sessions {
+            connection.release(&mut relay);
+        }
+        assert_eq!(relay.session_count(), 0);
     }
 
     #[test]

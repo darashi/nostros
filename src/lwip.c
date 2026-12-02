@@ -20,7 +20,7 @@
 #include "lwip/timeouts.h"
 #include "netif/ethernet.h"
 
-extern void relay_accepted(void *context, void *peer);
+extern int relay_accepted(void *context, void *peer);
 extern void relay_address(uint8_t family, const uint8_t *addr, uint8_t prefix, int added);
 
 static struct netif iface;
@@ -167,8 +167,8 @@ static err_t accepted(void *arg, struct tcp_pcb *pcb, err_t err)
 	tcp_recv(pcb, peer_recv);
 	tcp_poll(pcb, peer_poll, 2);
 	tcp_nagle_disable(pcb);
-	relay_accepted(current_relay, p);
-	return ERR_OK;
+	/* Rust takes ownership and aborts the PCB if it cannot admit the peer. */
+	return relay_accepted(current_relay, p) ? ERR_OK : ERR_ABRT;
 }
 
 int net_start(const uint8_t *address, uint8_t prefix, const uint8_t *gateway)
@@ -202,7 +202,7 @@ int net_start(const uint8_t *address, uint8_t prefix, const uint8_t *gateway)
 	if (!pcb)
 		return -10;
 	if (tcp_bind(pcb, IP_ANY_TYPE, 80) != ERR_OK ||
-	    !(listener = tcp_listen_with_backlog(pcb, MEMP_NUM_TCP_PCB))) {
+	    !(listener = tcp_listen(pcb))) {
 		tcp_abort(pcb);
 		return -11;
 	}
