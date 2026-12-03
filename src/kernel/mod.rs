@@ -31,10 +31,24 @@ pub(crate) fn monotonic_ns() -> u64 {
     cpu::monotonic_ns()
 }
 
-static BOOT_UNIX_SECONDS: AtomicI64 = AtomicI64::new(0);
+// The wall time minus the uptime, and the uptime in seconds when the CMOS clock last set it.
+static WALL_OFFSET: AtomicI64 = AtomicI64::new(0);
+static WALL_CHECKED: AtomicI64 = AtomicI64::new(-1);
 
+/// Seconds since the Unix epoch. The PIT clock falls behind whenever QEMU stops running the
+/// guest without its emulated PIT catching up, so the CMOS clock is read again each second of
+/// uptime. Both clocks drop fractions, so differences of a second are left alone.
 pub(crate) fn unix_seconds() -> i64 {
-    BOOT_UNIX_SECONDS.load(Ordering::Relaxed) + (monotonic_ns() / 1_000_000_000) as i64
+    let uptime = (monotonic_ns() / 1_000_000_000) as i64;
+    let mut offset = WALL_OFFSET.load(Ordering::Relaxed);
+    if WALL_CHECKED.swap(uptime, Ordering::Relaxed) != uptime {
+        let wall = cpu::rtc_unix_seconds();
+        if (wall - offset - uptime).abs() > 1 {
+            offset = wall - uptime;
+            WALL_OFFSET.store(offset, Ordering::Relaxed);
+        }
+    }
+    offset + uptime
 }
 
 static NIC: Mutex<Option<virtio::Nic>> = Mutex::new(None);
@@ -233,10 +247,6 @@ extern "C" fn kernel_main(multiboot: u32) -> ! {
     unsafe { NETWORK.init(network, network_size) };
 
     cpu::interrupts_init();
-    BOOT_UNIX_SECONDS.store(
-        cpu::rtc_unix_seconds() - (monotonic_ns() / 1_000_000_000) as i64,
-        Ordering::Relaxed,
-    );
     let found = virtio::probe().unwrap_or_else(|reason| fail(reason));
     let io = found.nic.io();
     *NIC.lock() = Some(found.nic);
