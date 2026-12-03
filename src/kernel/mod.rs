@@ -9,7 +9,7 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicI64, Ordering};
 use core::{ptr, slice};
 
-use crate::heap::{Heap, NETWORK, RELAY};
+use crate::heap::{self, Heap, NETWORK, RELAY};
 use crate::sync::Mutex;
 
 pub(crate) struct Console;
@@ -120,6 +120,7 @@ struct MultibootInfo {
 
 const CMDLINE_MAX: usize = 4096;
 const MIN_RELAY_HEAP: usize = 64 * 1024 * 1024;
+const MIN_NETWORK_HEAP: usize = 8 * 1024 * 1024;
 const MAX_RANGES: usize = 32;
 
 /// Free physical memory below 4 GiB, outside the kernel image and the first megabyte.
@@ -149,12 +150,8 @@ impl FreeMemory {
         Some(start as *mut u8)
     }
 
-    fn largest(&self) -> usize {
-        self.ranges[..self.count]
-            .iter()
-            .map(|(start, end)| end - start)
-            .max()
-            .unwrap_or(0)
+    fn lengths(&self) -> [usize; MAX_RANGES] {
+        self.ranges.map(|(start, end)| end - start)
     }
 }
 
@@ -224,19 +221,16 @@ extern "C" fn kernel_main(multiboot: u32) -> ! {
     let (len, mut free) =
         unsafe { read_multiboot(multiboot as usize as *const MultibootInfo, &mut cmdline) };
 
-    // lwIP keeps an eighth of free memory. The relay heap takes the largest size that fits in
-    // the rest, which is 96 MiB with 128 MiB of RAM and 192 MiB with 256 MiB.
-    let largest = free.largest();
-    let size = Heap::fit(largest - largest / 8)
-        .filter(|&size| size >= MIN_RELAY_HEAP)
+    // The relay heap is 96 MiB with 128 MiB of RAM and 192 MiB with 256 MiB.
+    let (relay_size, network_size) = heap::split(&free.lengths()[..free.count], MIN_NETWORK_HEAP)
+        .filter(|&(size, _)| size >= MIN_RELAY_HEAP)
         .unwrap_or_else(|| fail("Not enough memory for the relay heap"));
-    let relay = free.take(Heap::footprint(size)).unwrap();
+    let relay = free.take(Heap::footprint(relay_size)).unwrap();
     // SAFETY: The range is page-aligned, free and never handed out again.
-    unsafe { RELAY.init(relay, size) };
-    let size = Heap::fit(free.largest()).unwrap_or_else(|| fail("No memory left for lwIP"));
-    let network = free.take(Heap::footprint(size)).unwrap();
+    unsafe { RELAY.init(relay, relay_size) };
+    let network = free.take(Heap::footprint(network_size)).unwrap();
     // SAFETY: As for the relay heap.
-    unsafe { NETWORK.init(network, size) };
+    unsafe { NETWORK.init(network, network_size) };
 
     cpu::interrupts_init();
     BOOT_UNIX_SECONDS.store(

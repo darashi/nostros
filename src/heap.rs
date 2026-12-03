@@ -289,6 +289,26 @@ unsafe extern "C" fn free(memory: *mut u8) {
     }
 }
 
+/// Sizes the relay and network heaps for free ranges of the given lengths. The relay heap goes
+/// in the longest range and the network heap in the longest one left after it. The relay heap
+/// takes the largest size that leaves an eighth of all free memory outside it and room for a
+/// network heap of at least `min_network` bytes. Memory outside those two ranges stays unused.
+pub(crate) fn split(lengths: &[usize], min_network: usize) -> Option<(usize, usize)> {
+    let (index, &longest) = lengths.iter().enumerate().max_by_key(|&(_, length)| length)?;
+    let (before, after) = (&lengths[..index], &lengths[index + 1..]);
+    let others = before.iter().chain(after).copied().max().unwrap_or(0);
+    let total: usize = lengths.iter().sum();
+    let mut relay = Heap::fit(longest.min(total - total / 8))?;
+    loop {
+        // The kernel carves whole pages, so the relay heap's last page is not left over.
+        let rest = longest - Heap::footprint(relay).next_multiple_of(ALIGN);
+        if let Some(network) = Heap::fit(rest.max(others)).filter(|&size| size >= min_network) {
+            return Some((relay, network));
+        }
+        relay = Heap::fit(Heap::footprint(relay) - 1)?;
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn under_pressure() -> bool {
     false // Unit tests use the host allocator.
@@ -337,6 +357,31 @@ mod tests {
         assert_eq!(Heap::fit(22 * mib), Some(20 * mib));
         assert_eq!(Heap::fit(Heap::footprint(96 * mib)), Some(96 * mib));
         assert_eq!(Heap::fit(4096), None);
+    }
+
+    #[test]
+    fn split_leaves_an_eighth_of_free_memory_to_the_network_heap() {
+        let kib = 1024;
+        let mib = 1024 * kib;
+        // QEMU's memory map at 128 MiB under SeaBIOS, then under OVMF.
+        assert_eq!(split(&[128448 * kib], 8 * mib), Some((96 * mib, 20 * mib)));
+        let ovmf = [5696, 12, 24, 4, 117608, 32].map(|length| length * kib);
+        assert_eq!(split(&ovmf, 8 * mib), Some((96 * mib, 12 * mib)));
+        // The relay heap shrinks to keep the network heap at its minimum.
+        assert_eq!(split(&ovmf, 16 * mib), Some((80 * mib, 24 * mib)));
+        assert_eq!(split(&[], 8 * mib), None);
+    }
+
+    #[test]
+    fn split_counts_the_page_that_ends_the_relay_heap() {
+        // The kernel carves the relay heap's footprint rounded up to a page.
+        for pages in 16..2048 {
+            let length = pages * ALIGN;
+            if let Some((relay, network)) = split(&[length], ALIGN) {
+                let used = Heap::footprint(relay).next_multiple_of(ALIGN);
+                assert!(used + Heap::footprint(network) <= length, "{length}");
+            }
+        }
     }
 
     #[test]
