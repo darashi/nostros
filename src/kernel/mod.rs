@@ -35,9 +35,9 @@ pub(crate) fn monotonic_ns() -> u64 {
 static WALL_OFFSET: AtomicI64 = AtomicI64::new(0);
 static WALL_CHECKED: AtomicI64 = AtomicI64::new(-1);
 
-/// Seconds since the Unix epoch. The PIT clock falls behind whenever QEMU stops running the
-/// guest without its emulated PIT catching up, so the CMOS clock is read again each second of
-/// uptime. Both clocks drop fractions, so differences of a second are left alone.
+/// Seconds since the Unix epoch. The monotonic clock can run slightly fast or slow, by the error
+/// in measuring the TSC or the hypervisor's own drift, so the CMOS clock is read again each
+/// second of uptime. Both clocks drop fractions, so differences of a second are left alone.
 pub(crate) fn unix_seconds() -> i64 {
     let uptime = (monotonic_ns() / 1_000_000_000) as i64;
     let mut offset = WALL_OFFSET.load(Ordering::Relaxed);
@@ -246,6 +246,8 @@ extern "C" fn kernel_main(multiboot: u32) -> ! {
     // SAFETY: As for the relay heap.
     unsafe { NETWORK.init(network, network_size) };
 
+    let clock = cpu::clock_init();
+    let _ = writeln!(Console, "Counting time with {clock}\r");
     cpu::interrupts_init();
     let found = virtio::probe().unwrap_or_else(|reason| fail(reason));
     let io = found.nic.io();

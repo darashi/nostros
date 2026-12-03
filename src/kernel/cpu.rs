@@ -1,7 +1,10 @@
-//! Port I/O, the serial console, interrupts, the PIT clock and the CMOS real-time clock.
+//! Port I/O, the serial console, interrupts, the PIT, the monotonic clock and the CMOS
+//! real-time clock.
 
 use core::arch::asm;
-use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU64, Ordering};
+use core::arch::x86_64::{__cpuid, _rdtsc};
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 pub(super) fn outb(port: u16, value: u8) {
     // SAFETY: Port writes have no memory effects visible to Rust.
@@ -104,13 +107,12 @@ const PIC2: u16 = 0xa0;
 const PIT_HZ: u64 = 1_193_182;
 const PIT_DIVISOR: u16 = 1193;
 
-static TICKS: AtomicU64 = AtomicU64::new(0);
 // The network device's IRQ line and the port that acknowledges it, once configured.
 static DEVICE_IRQ: AtomicU8 = AtomicU8::new(u8::MAX);
 static DEVICE_ACK_PORT: AtomicU16 = AtomicU16::new(0);
 
-/// Loads the IDT, remaps the PICs to vectors 32-47, starts the 1 kHz PIT and enables
-/// interrupts. Only the timer and the cascade are unmasked.
+/// Loads the IDT, remaps the PICs to vectors 32-47, starts the 1 kHz PIT that wakes the CPU and
+/// enables interrupts. Only the timer and the cascade are unmasked.
 pub(super) fn interrupts_init() {
     let idt = &raw mut IDT;
     for vector in 0..256 {
@@ -180,9 +182,7 @@ extern "C" fn interrupt(irq: u32) {
         outb(PIC1, 0x20);
         return;
     }
-    if irq == 0 {
-        TICKS.fetch_add(1, Ordering::Relaxed);
-    } else if irq == DEVICE_IRQ.load(Ordering::Relaxed) {
+    if irq == DEVICE_IRQ.load(Ordering::Relaxed) {
         inb(DEVICE_ACK_PORT.load(Ordering::Relaxed));
     }
     if irq >= 8 {
@@ -205,10 +205,139 @@ extern "C" fn exception(frame: *const u64) -> ! {
     super::crash()
 }
 
-/// Nanoseconds since the PIT started, in steps of about one millisecond.
+// KVM's time information for one CPU, which the hypervisor keeps current. Time is
+// system_time plus the TSC cycles since tsc_timestamp, scaled by tsc_to_system_mul and
+// tsc_shift. An odd version marks an update in progress.
+#[repr(C, align(64))]
+struct PvClock {
+    version: u32,
+    _pad: u32,
+    tsc_timestamp: u64,
+    system_time: u64,
+    tsc_to_system_mul: u32,
+    tsc_shift: i8,
+    _flags: u8,
+    _reserved: [u8; 2],
+}
+
+struct PvClockPage(UnsafeCell<PvClock>);
+
+// SAFETY: Only the hypervisor writes the page, and readers check its version.
+unsafe impl Sync for PvClockPage {}
+
+static PVCLOCK: PvClockPage = PvClockPage(UnsafeCell::new(PvClock {
+    version: 0,
+    _pad: 0,
+    tsc_timestamp: 0,
+    system_time: 0,
+    tsc_to_system_mul: 0,
+    tsc_shift: 0,
+    _flags: 0,
+    _reserved: [0; 2],
+}));
+
+const MSR_KVM_SYSTEM_TIME_NEW: u32 = 0x4b56_4d01;
+const KVM_FEATURE_CLOCKSOURCE2: u32 = 1 << 3;
+
+static KVM_CLOCK: AtomicBool = AtomicBool::new(false);
+// Without the KVM clock: the TSC at boot and its scale to nanoseconds.
+static TSC_BASE: AtomicU64 = AtomicU64::new(0);
+static TSC_MUL: AtomicU32 = AtomicU32::new(0);
+static TSC_SHIFT: AtomicU32 = AtomicU32::new(0);
+// The clock's reading at boot, which monotonic_ns subtracts.
+static BOOT_NS: AtomicU64 = AtomicU64::new(0);
+
+fn rdtsc() -> u64 {
+    // SAFETY: Every x86_64 CPU has RDTSC, and it has no side effects.
+    unsafe { _rdtsc() }
+}
+
+fn scale(cycles: u64, mul: u32, shift: i8) -> u64 {
+    let cycles = if shift >= 0 {
+        u128::from(cycles) << shift
+    } else {
+        u128::from(cycles >> -shift)
+    };
+    ((cycles * u128::from(mul)) >> 32) as u64
+}
+
+fn kvm_clock_available() -> bool {
+    let signature = __cpuid(0x4000_0000);
+    let name = [signature.ebx, signature.ecx, signature.edx];
+    name == [0x4b4d_564b, 0x564b_4d56, 0x4d] // "KVMKVMKVM\0\0\0"
+        && signature.eax >= 0x4000_0001
+        && __cpuid(0x4000_0001).eax & KVM_FEATURE_CLOCKSOURCE2 != 0
+}
+
+/// Cycles per second of the TSC, counted over 50 ms of PIT channel 2.
+fn tsc_hz() -> u64 {
+    const COUNT: u16 = (PIT_HZ / 20) as u16;
+    outb(0x61, (inb(0x61) & !0x02) | 0x01); // gate channel 2 on, speaker off
+    outb(0x43, 0xb0); // channel 2, low then high byte, interrupt on terminal count
+    outb(0x42, COUNT as u8);
+    outb(0x42, (COUNT >> 8) as u8);
+    let start = rdtsc();
+    while inb(0x61) & 0x20 == 0 {
+        core::hint::spin_loop();
+    }
+    (rdtsc() - start) * PIT_HZ / u64::from(COUNT)
+}
+
+/// Starts the monotonic clock: the KVM clock where the hypervisor offers it, otherwise the TSC
+/// measured against the PIT. Either keeps counting while the guest is not running. Returns the
+/// clock's name.
+pub(super) fn clock_init() -> &'static str {
+    if kvm_clock_available() {
+        let address = PVCLOCK.0.get() as u64;
+        // SAFETY: The page is static, aligned and identity-mapped, and bit 0 enables updates.
+        unsafe {
+            asm!("wrmsr", in("ecx") MSR_KVM_SYSTEM_TIME_NEW, in("eax") address as u32 | 1,
+                in("edx") (address >> 32) as u32, options(nostack));
+        }
+        KVM_CLOCK.store(true, Ordering::Relaxed);
+        BOOT_NS.store(clock_ns(), Ordering::Relaxed);
+        "the KVM clock"
+    } else {
+        // Choose the shift that keeps the multiplier, 2^32 ns per (cycle << shift), below 2^32.
+        let hz = tsc_hz().max(1);
+        let shift = (0..63).find(|&shift| u128::from(hz) << shift > 1_000_000_000).unwrap();
+        let mul = (1_000_000_000u128 << 32) / (u128::from(hz) << shift);
+        TSC_MUL.store(mul as u32, Ordering::Relaxed);
+        TSC_SHIFT.store(shift, Ordering::Relaxed);
+        TSC_BASE.store(rdtsc(), Ordering::Relaxed);
+        "the TSC"
+    }
+}
+
+fn clock_ns() -> u64 {
+    if !KVM_CLOCK.load(Ordering::Relaxed) {
+        let cycles = rdtsc().wrapping_sub(TSC_BASE.load(Ordering::Relaxed));
+        let shift = TSC_SHIFT.load(Ordering::Relaxed) as i8;
+        return scale(cycles, TSC_MUL.load(Ordering::Relaxed), shift);
+    }
+    let page = PVCLOCK.0.get();
+    loop {
+        // SAFETY: The page is valid forever. The hypervisor bumps the version around updates, so
+        // equal even versions before and after mean the fields in between are consistent.
+        unsafe {
+            let version = (&raw const (*page).version).read_volatile();
+            core::sync::atomic::fence(Ordering::Acquire);
+            let timestamp = (&raw const (*page).tsc_timestamp).read_volatile();
+            let system_time = (&raw const (*page).system_time).read_volatile();
+            let mul = (&raw const (*page).tsc_to_system_mul).read_volatile();
+            let shift = (&raw const (*page).tsc_shift).read_volatile();
+            let tsc = rdtsc();
+            core::sync::atomic::fence(Ordering::Acquire);
+            if version & 1 == 0 && (&raw const (*page).version).read_volatile() == version {
+                return system_time.wrapping_add(scale(tsc.wrapping_sub(timestamp), mul, shift));
+            }
+        }
+    }
+}
+
+/// Nanoseconds since clock_init.
 pub(super) fn monotonic_ns() -> u64 {
-    let ticks = u128::from(TICKS.load(Ordering::Relaxed));
-    (ticks * u128::from(PIT_DIVISOR) * 1_000_000_000 / u128::from(PIT_HZ)) as u64
+    clock_ns().saturating_sub(BOOT_NS.load(Ordering::Relaxed))
 }
 
 /// Halts until `ready` holds or the clock reaches `deadline_ns`. The timer wakes the CPU every
