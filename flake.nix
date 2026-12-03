@@ -1,5 +1,5 @@
 {
-  description = "An in-memory NIP-01 Nostr relay on its own x86_64 kernel";
+  description = "An OS that relays Nostr";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";

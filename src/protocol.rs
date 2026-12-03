@@ -4,7 +4,7 @@ use core::{fmt::Write, mem::size_of};
 use crate::crypto::{sha256, unhex, verify};
 use crate::json::{self, Parser, quote};
 
-// strfry's defaults, which yabu.me and r.kojira.io run with: maxReqFilterSize, maxEventSize,
+// strfry's defaults: maxReqFilterSize, maxEventSize,
 // maxNumTags and maxTagValSize. The WebSocket message limit bounds REQ size and filter values.
 const MAX_FILTERS: usize = 200;
 const MAX_EVENT_BYTES: usize = 64 * 1024;

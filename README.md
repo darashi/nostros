@@ -1,4 +1,4 @@
-# nostros
+# nostros: An OS that relays Nostr
 
 nostros is an in-memory Nostr relay. It accepts NIP-01 messages over WebSocket at `/` and verifies each event's canonical SHA-256 ID and BIP-340 signature before accepting it. The Rust server and [lwIP](https://github.com/lwip-tcpip/lwip) run in one event loop over virtio-net on a small x86_64 kernel of its own. [NIP-01 revision implemented](https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/01.md)
 
@@ -46,7 +46,7 @@ Each history query walks events from newest to oldest, applies each filter's own
 
 ## Operating limits
 
-The protocol limits follow yabu.me and r.kojira.io, two strfry relays for Japanese users. Where their published values differ, the relay takes the smaller one. Limits they do not publish use strfry's defaults.
+The protocol limits follow public strfry relays and strfry's defaults.
 
 | Resource | Limit |
 | --- | --- |
