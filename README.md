@@ -7,7 +7,7 @@ nostros is an in-memory Nostr relay. It accepts NIP-01 messages over WebSocket a
 
 ## Run
 
-On x86_64 Linux with Nix flakes enabled, configure Git with read access to the [nostrwire repository](https://github.com/darashi/nostrwire), then run the following command from the repository root.
+On x86_64 Linux with Nix flakes enabled, run the following command from the repository root.
 
 ```sh
 nix run

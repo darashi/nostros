@@ -28,7 +28,7 @@
         src = self;
         cargoDeps = pkgs.rustPlatform.importCargoLock {
           lockFile = ./Cargo.lock;
-          # Fetch the locked revision with the invoking user's Git credentials.
+          # Fetch the locked Git revision of nostrwire.
           allowBuiltinFetchGit = true;
         };
         nativeBuildInputs = [ rust pkgs.rustPlatform.cargoSetupHook ];
