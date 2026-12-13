@@ -1,8 +1,10 @@
 //! A single-CPU x86_64 kernel for the relay: Multiboot boot, identity-mapped memory, the serial
-//! console, PIC and PIT interrupts, the CMOS clock and one legacy virtio-net device.
+//! console mirrored on the screen, PIC and PIT interrupts, the CMOS clock and one legacy
+//! virtio-net device.
 
 mod boot;
 mod cpu;
+mod screen;
 mod virtio;
 
 use core::fmt::{self, Write};
@@ -17,6 +19,7 @@ pub(crate) struct Console;
 impl Write for Console {
     fn write_str(&mut self, message: &str) -> fmt::Result {
         cpu::serial_write(message.as_bytes());
+        screen::write(message.as_bytes());
         Ok(())
     }
 }
@@ -130,7 +133,11 @@ struct MultibootInfo {
     _modules_and_symbols: [u32; 6],
     mmap_length: u32,
     mmap_addr: u32,
+    _drives_to_vbe: [u32; 9],
+    framebuffer: screen::Framebuffer,
 }
+
+const _: () = assert!(core::mem::offset_of!(MultibootInfo, framebuffer) == 88);
 
 const CMDLINE_MAX: usize = 4096;
 const MIN_RELAY_HEAP: usize = 64 * 1024 * 1024;
@@ -174,8 +181,8 @@ unsafe extern "C" {
     static __kernel_end: u8;
 }
 
-/// Copies the command line and collects free memory before anything can overwrite the
-/// Multiboot information, which the loader may have placed in free memory.
+/// Copies the command line, sets up the screen and collects free memory before anything can
+/// overwrite the Multiboot information, which the loader may have placed in free memory.
 ///
 /// # Safety
 /// `info` must point at the loader's Multiboot information.
@@ -188,6 +195,9 @@ unsafe fn read_multiboot(info: *const MultibootInfo, cmdline: &mut [u8]) -> (usi
         let text = unsafe { core::ffi::CStr::from_ptr(info.cmdline as usize as *const _) };
         len = text.count_bytes().min(cmdline.len());
         cmdline[..len].copy_from_slice(&text.to_bytes()[..len]);
+    }
+    if info.flags & (1 << 12) != 0 {
+        screen::init(&info.framebuffer);
     }
     let mut free = FreeMemory {
         ranges: [(0, 0); MAX_RANGES],

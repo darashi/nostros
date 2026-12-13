@@ -35,6 +35,20 @@ impl<T> Mutex<T> {
             value: unsafe { &mut *self.value.get() },
         }
     }
+
+    /// Returns None instead of spinning while another holder, such as code that a CPU
+    /// exception interrupted, keeps the lock.
+    #[cfg(not(test))]
+    pub(crate) fn try_lock(&self) -> Option<Guard<'_, T>> {
+        self.locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()?;
+        Some(Guard {
+            locked: &self.locked,
+            // SAFETY: Only the successful acquirer constructs a guard.
+            value: unsafe { &mut *self.value.get() },
+        })
+    }
 }
 
 pub(crate) struct Guard<'a, T> {
