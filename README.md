@@ -2,6 +2,9 @@
 
 nostros is an in-memory Nostr relay. It accepts NIP-01 messages over WebSocket at `/` and verifies each event's canonical SHA-256 ID and BIP-340 signature before accepting it. The Rust server and [lwIP](https://github.com/lwip-tcpip/lwip) run in one event loop over virtio-net on a small x86_64 kernel of its own. [NIP-01 revision implemented](https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/01.md)
 
+> [!WARNING]
+> nostros is a proof of concept and is not intended for production use.
+
 ## Run
 
 On x86_64 Linux with Nix flakes enabled, configure Git with read access to the [nostrwire repository](https://github.com/darashi/nostrwire), then run the following command from the repository root.
