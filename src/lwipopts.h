@@ -11,6 +11,9 @@
 #define LWIP_HOOK_TCP_ISN(local, lport, remote, rport) nostros_random()
 
 #define LWIP_DHCP                  1
+/* Bind a DHCP lease on its ACK. Conflict detection would hold it back about eight
+ * seconds with ARP probes and announcements, like DAD skipped below for IPv6. */
+#define LWIP_DHCP_DOES_ACD_CHECK   0
 #define LWIP_NETIF_EXT_STATUS_CALLBACK 1
 #define LWIP_IPV6                  1
 /* A 64-bit reassembly helper doesn't fit in the 8-byte fragment header. */
