@@ -1,7 +1,10 @@
+use secp256k1::{
+    Keypair, Secp256k1,
+    hashes::{Hash, sha256},
+};
 use std::collections::BTreeMap;
-use std::fmt;
+use std::sync::LazyLock;
 
-use crate::crypto::{sha256, unhex, verify};
 use crate::json::{Parser, quote};
 
 pub fn quoted(text: &str) -> String {
@@ -12,7 +15,7 @@ pub fn quoted(text: &str) -> String {
 
 pub fn string(raw: &str) -> String {
     let mut p = Parser::new(raw);
-    let text = p.owned_string().unwrap();
+    let text = p.string().unwrap().into_owned();
     p.end().unwrap();
     text
 }
@@ -105,50 +108,17 @@ pub fn event(name: &str) -> Event {
     Event::parse(raw(name))
 }
 
-/// Signs an event with secret key 1 and nonce 1. The public key and the nonce point are then
-/// both the generator, so the signature is its x coordinate and 1 + e mod n. That is insecure
-/// but valid BIP-340, and it lets tests make events of any size without a signing library.
+/// Signs a fixture with a deterministic test key, independently of the relay.
 pub fn signed(kind: u16, created_at: i64, content: &str) -> Event {
-    const GENERATOR_X: &str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
-    const ORDER: (u128, u128) = (
-        0xfffffffffffffffffffffffffffffffe,
-        0xbaaedce6af48a03bbfd25e8cd0364141,
-    );
+    static SECP: LazyLock<Secp256k1<secp256k1::All>> = LazyLock::new(Secp256k1::new);
+    static KEY: LazyLock<Keypair> =
+        LazyLock::new(|| Keypair::from_seckey_byte_array(&SECP, [1; 32]).unwrap());
+    let (pubkey, _) = KEY.x_only_public_key();
     let content = quoted(content);
-    let canonical = format!("[0,\"{GENERATOR_X}\",{created_at},{kind},[],{content}]");
-    let id = sha256(canonical.as_bytes());
-    let tag = sha256(b"BIP0340/challenge");
-    let x: [u8; 32] = unhex(GENERATOR_X).unwrap();
-    let e = sha256(&[&tag[..], &tag, &x, &x, &id].concat());
-    let high = u128::from_be_bytes(e[..16].try_into().unwrap());
-    let low = u128::from_be_bytes(e[16..].try_into().unwrap());
-    let (low, carry) = low.overflowing_add(1);
-    let (high, overflow) = high.overflowing_add(u128::from(carry));
-    let (high, low) = if overflow || (high, low) >= ORDER {
-        let (low, borrow) = low.overflowing_sub(ORDER.1);
-        (high.wrapping_sub(ORDER.0 + u128::from(borrow)), low)
-    } else {
-        (high, low)
-    };
-    let s = [high.to_be_bytes(), low.to_be_bytes()].concat();
-    let sig: [u8; 64] = [&x[..], &s].concat().try_into().unwrap();
-    verify(&x, &id, &sig).unwrap();
-    let raw = format!(
-        r#"{{"id":"{}","pubkey":"{GENERATOR_X}","created_at":{created_at},"kind":{kind},"tags":[],"content":{content},"sig":"{}"}}"#,
-        Hex(&id),
-        Hex(&sig)
-    );
-    Event::parse(&raw)
-}
-
-struct Hex<'a, const N: usize>(&'a [u8; N]);
-
-impl<const N: usize> fmt::Display for Hex<'_, N> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        const DIGITS: &[u8; 16] = b"0123456789abcdef";
-        let pairs = self
-            .0
-            .map(|b| [DIGITS[usize::from(b >> 4)], DIGITS[usize::from(b & 15)]]);
-        f.write_str(str::from_utf8(pairs.as_flattened()).expect("hex digits are ASCII"))
-    }
+    let canonical = format!("[0,\"{pubkey}\",{created_at},{kind},[],{content}]");
+    let id = sha256::Hash::hash(canonical.as_bytes());
+    let sig = SECP.sign_schnorr_no_aux_rand(id.as_ref(), &KEY);
+    Event::parse(&format!(
+        r#"{{"id":"{id}","pubkey":"{pubkey}","created_at":{created_at},"kind":{kind},"tags":[],"content":{content},"sig":"{sig}"}}"#
+    ))
 }

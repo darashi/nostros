@@ -1,5 +1,6 @@
 use alloc::{borrow::Cow, string::String, vec::Vec};
-use core::{fmt::Write, str::FromStr};
+#[cfg(test)]
+use core::fmt::Write;
 
 pub(crate) type Result<T> = core::result::Result<T, &'static str>;
 
@@ -9,6 +10,7 @@ fn plain_end(text: &str) -> Option<usize> {
         .position(|b| b < 0x20 || matches!(b, b'"' | b'\\'))
 }
 
+#[cfg(test)]
 pub(crate) fn quote(out: &mut String, text: &str) {
     out.push('"');
     let (plain, rest) = text.split_at(plain_end(text).unwrap_or(text.len()));
@@ -59,7 +61,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn expect(&mut self, token: &str) -> Result<()> {
+    pub(crate) fn expect(&mut self, token: &str) -> Result<()> {
         self.peek();
         if !self.take(token) {
             return Err("unexpected JSON token");
@@ -121,7 +123,7 @@ impl<'a> Parser<'a> {
             .ok_or("unescaped control character")
     }
 
-    fn skip_string(&mut self) -> Result<()> {
+    pub(crate) fn skip_string(&mut self) -> Result<()> {
         self.expect("\"")?;
         self.plain()?;
         while self.take("\\") {
@@ -151,10 +153,6 @@ impl<'a> Parser<'a> {
         Ok(Cow::Owned(text))
     }
 
-    pub(crate) fn owned_string(&mut self) -> Result<String> {
-        self.string().map(Cow::into_owned)
-    }
-
     fn digits(&mut self) -> Result<()> {
         let rest = self.rest.trim_start_matches(|c: char| c.is_ascii_digit());
         if rest.len() == self.rest.len() {
@@ -164,7 +162,7 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn number(&mut self) -> Result<&'a str> {
+    pub(crate) fn number(&mut self) -> Result<&'a str> {
         self.peek();
         let start = self.rest;
         self.take("-");
@@ -183,15 +181,11 @@ impl<'a> Parser<'a> {
         Ok(&start[..start.len() - self.rest.len()])
     }
 
-    pub(crate) fn integer<T: FromStr>(&mut self) -> Result<T> {
-        let number = self.number()?;
-        if number == "-0" {
-            return Err("expected an integer in range");
-        }
-        number.parse().map_err(|_| "expected an integer in range")
-    }
-
-    fn sequence(&mut self, end: &str, mut item: impl FnMut(&mut Self) -> Result<()>) -> Result<()> {
+    pub(crate) fn sequence(
+        &mut self,
+        end: &str,
+        mut item: impl FnMut(&mut Self) -> Result<()>,
+    ) -> Result<()> {
         self.peek();
         if self.take(end) {
             return Ok(());

@@ -5,3 +5,11 @@ version = 4
 [[package]]
 name = "nostros"
 version = "0.1.0"
+dependencies = [
+ "nostrwire",
+]
+
+[[package]]
+name = "nostrwire"
+version = "0.1.0"
+source = "git+https://github.com/darashi/nostrwire#4c4cf21f73c2e6999d04db4441614949c102461a"

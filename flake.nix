@@ -26,7 +26,12 @@
         pname = "nostros";
         version = "0.1.0";
         src = self;
-        nativeBuildInputs = [ rust ];
+        cargoDeps = pkgs.rustPlatform.importCargoLock {
+          lockFile = ./Cargo.lock;
+          # Fetch the locked revision with the invoking user's Git credentials.
+          allowBuiltinFetchGit = true;
+        };
+        nativeBuildInputs = [ rust pkgs.rustPlatform.cargoSetupHook ];
         hardeningDisable = [ "all" ];
         # The Makefile has already stripped the kernel and converted it for Multiboot.
         dontFixup = true;
@@ -136,7 +141,9 @@
         http = pkgs.stdenv.mkDerivation {
           name = "nostros-relay-tests";
           src = self;
-          nativeBuildInputs = [ rust ];
+          cargoDeps = pkgs.rustPlatform.importCargoLock { lockFile = ./tests/guest/Cargo.lock; };
+          cargoRoot = "tests/guest";
+          nativeBuildInputs = [ rust pkgs.rustPlatform.cargoSetupHook ];
           NOSTROS_RUNNER = "${runner}/bin/run-nostros";
           buildPhase = ''
             cargo test --manifest-path tests/guest/Cargo.toml --frozen --release --test relay -- --test-threads=2

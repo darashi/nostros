@@ -4,19 +4,20 @@
 //! the current time, writes out what `output` returns, and closes the socket once `is_closed`
 //! holds and the output is drained.
 
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use core::mem;
+use nostrwire::relay::{Connection as WireConnection, Encoder, Received};
+use nostrwire::websocket::Limits;
 
 use crate::{
-    protocol::{self, Command, Rejection},
+    protocol,
     relay::{DeliveryError, Relay},
-    websocket::{self, Frames, HandshakeError, Message, ProtocolError, frame},
 };
 
+const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 const MAX_HEAD: usize = 4096;
 const HANDSHAKE_MS: u64 = 3000;
 const PING_INTERVAL_MS: u64 = 60_000;
-const MAX_FUTURE_SECONDS: i64 = 15 * 60;
 // A refill pulls this much from the relay at most, so the relay's queue stays the one backlog.
 const DELIVERY_BATCH: usize = 16;
 const DELIVERY_BYTES: usize = 16 * 1024;
@@ -25,7 +26,6 @@ const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r
 const BODY: &[u8] = b"Please use a Nostr client to connect.\n";
 const BAD_REQUEST: &[u8] =
     b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-const UPGRADE_REQUIRED: &[u8] = b"HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 const NOT_FOUND: &[u8] =
     b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 const METHOD_NOT_ALLOWED: &[u8] = b"HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -33,9 +33,40 @@ const HEADERS_TOO_LARGE: &[u8] = b"HTTP/1.1 431 Request Header Fields Too Large\
 const UNAVAILABLE: &[u8] =
     b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
+pub(crate) fn limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_header_bytes = MAX_HEAD;
+    limits.max_message_bytes = MAX_MESSAGE_BYTES;
+    limits.max_filters = 200;
+    limits
+}
+
+fn has_token(value: &[u8], token: &[u8]) -> bool {
+    value
+        .split(|&b| b == b',')
+        .any(|part| part.trim_ascii().eq_ignore_ascii_case(token))
+}
+
+fn upgrade_requested(head: &[u8]) -> bool {
+    head.split(|&b| b == b'\n').skip(1).any(|line| {
+        let Some((name, value)) = field(line) else {
+            return false;
+        };
+        name.eq_ignore_ascii_case(b"Sec-WebSocket-Key")
+            || name.eq_ignore_ascii_case(b"Sec-WebSocket-Version")
+            || name.eq_ignore_ascii_case(b"Upgrade") && has_token(value, b"websocket")
+    })
+}
+
+fn field(line: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut parts = line.splitn(2, |&b| b == b':');
+    Some((parts.next()?, parts.next()?))
+}
+
 struct Session {
     id: usize,
-    frames: Frames,
+    wire: WireConnection,
+    encoder: Encoder,
     next_ping: u64,
     ping_number: u32,
     awaiting_pong: bool,
@@ -48,7 +79,7 @@ struct Session {
 
 enum State {
     Request { head: Vec<u8>, deadline: u64 },
-    Open(Session),
+    Open(Box<Session>),
 }
 
 pub struct Connection {
@@ -97,29 +128,26 @@ impl Connection {
             }
             State::Open(session) => {
                 let mut unread = input;
-                let message = session.frames.receive(&mut unread);
-                match message {
-                    Ok(Some(Message::Text(text))) => {
-                        let command = protocol::parse(&text);
-                        match command {
-                            Ok(Command::Event(event))
-                                if event.created_at > unix_s + MAX_FUTURE_SECONDS =>
-                            {
-                                relay.reject(session.id, Rejection::Event(event.id, "invalid: created_at exceeds the relay clock by more than 15 minutes"));
-                            }
-                            Ok(command) => relay.handle(session.id, command),
-                            Err(error) => relay.reject(session.id, error),
+                match session.wire.receive(&mut unread) {
+                    Some(Received::Message { message, text }) => {
+                        match protocol::validate(&message, &text, unix_s) {
+                            Ok(()) => relay.handle(session.id, message),
+                            Err(reply) => relay.reject(session.id, reply),
                         }
                     }
-                    Ok(Some(Message::Ping(payload))) => session.pong = Some(payload),
-                    Ok(Some(Message::Pong(payload))) => {
-                        if payload == session.ping_number.to_be_bytes() {
-                            session.awaiting_pong = false;
-                        }
+                    Some(Received::Invalid { reply, text, .. }) => {
+                        relay.reject(session.id, protocol::invalid_reply(reply, &text))
                     }
-                    Ok(Some(Message::Close(payload))) => self.close(&frame(8, &payload)),
-                    Ok(None) => {}
-                    Err(error) => self.close(&error.close_frame()),
+                    Some(Received::Write(pong)) => session.pong = Some(pong),
+                    Some(Received::Pong(payload))
+                        if payload == session.ping_number.to_be_bytes() =>
+                    {
+                        session.awaiting_pong = false;
+                    }
+                    Some(Received::WriteAndClose(bytes) | Received::Failed { bytes, .. }) => {
+                        self.close(&bytes)
+                    }
+                    _ => {}
                 }
                 input.len() - unread.len()
             }
@@ -146,7 +174,7 @@ impl Connection {
         let path = target.split(|&b| b == b'?').next().unwrap_or_default();
         let (headers, body): (&[u8], &[u8]) = match (method, path) {
             _ if method.is_empty() || !path.starts_with(b"/") => (BAD_REQUEST, b""),
-            (b"GET", b"/") if websocket::requested(head) => {
+            (b"GET", b"/") if upgrade_requested(head) => {
                 return self.upgrade(relay, head, now_ms);
             }
             (b"GET", b"/") => (OK, BODY),
@@ -159,24 +187,30 @@ impl Connection {
     }
 
     fn upgrade(&mut self, relay: &mut Relay, head: &[u8], now_ms: u64) {
-        let response = match websocket::handshake(head) {
-            Ok(response) => response,
-            Err(HandshakeError::BadRequest) => return self.close(BAD_REQUEST),
-            Err(HandshakeError::Version) => return self.close(UPGRADE_REQUIRED),
+        let mut wire = WireConnection::default()
+            .without_compression()
+            .with_limits(limits());
+        let (response, encoder) = match wire.receive(&mut &head[..]) {
+            Some(Received::Opened {
+                response, encoder, ..
+            }) => (response, encoder),
+            Some(Received::WriteAndClose(response)) => return self.close(&response),
+            _ => return self.close(BAD_REQUEST),
         };
         let Some(id) = relay.connect() else {
             return self.close(UNAVAILABLE);
         };
-        self.output.extend_from_slice(response.as_bytes());
-        self.state = State::Open(Session {
+        self.output.extend_from_slice(&response);
+        self.state = State::Open(Box::new(Session {
             id,
-            frames: Frames::default(),
+            wire,
+            encoder,
             next_ping: now_ms + PING_INTERVAL_MS,
             ping_number: 0,
             awaiting_pong: false,
             ping_unsent: false,
             pong: None,
-        });
+        }));
     }
 
     /// Bytes ready to send. Once those are drained, the next call adds any pending ping and pong
@@ -191,31 +225,32 @@ impl Connection {
         if let (false, true, State::Open(session)) =
             (self.closed, self.output.is_empty(), &mut self.state)
         {
-            if let Some(payload) = session.pong.take() {
-                self.output.extend_from_slice(&frame(10, &payload));
+            if let Some(pong) = session.pong.take() {
+                self.output.extend_from_slice(&pong);
             }
             if mem::take(&mut session.ping_unsent) {
-                self.output
-                    .extend_from_slice(&frame(9, &session.ping_number.to_be_bytes()));
+                self.output.extend_from_slice(
+                    &session
+                        .encoder
+                        .ping(&session.ping_number.to_be_bytes())
+                        .expect("four-byte ping"),
+                );
             }
             let id = session.id;
             for _ in 0..DELIVERY_BATCH {
                 match relay.next(id) {
                     Ok(Some(reply)) => {
                         self.output
-                            .extend_from_slice(&frame(1, reply.to_json().as_bytes()));
+                            .extend_from_slice(&session.encoder.text(&reply.to_json()));
                     }
                     Ok(None) => break,
                     Err(error) => {
-                        let error = match error {
-                            DeliveryError::QueueFull => {
-                                ProtocolError::new(1008, "Delivery queue full")
-                            }
-                            DeliveryError::Overloaded => {
-                                ProtocolError::new(1013, "Relay overloaded")
-                            }
+                        let (code, reason) = match error {
+                            DeliveryError::QueueFull => (1008, "Delivery queue full"),
+                            DeliveryError::Overloaded => (1013, "Relay overloaded"),
                         };
-                        self.close(&error.close_frame());
+                        let close = session.wire.close(code, reason).expect("open WebSocket");
+                        self.close(&close);
                         break;
                     }
                 }
@@ -248,7 +283,11 @@ impl Connection {
             // The client did not finish its request head in time; drop it without a response.
             State::Request { .. } => self.closed = true,
             State::Open(session) if session.awaiting_pong => {
-                self.close(&ProtocolError::new(1001, "Ping timed out").close_frame());
+                let close = session
+                    .wire
+                    .close(1001, "Ping timed out")
+                    .expect("open WebSocket");
+                self.close(&close);
             }
             State::Open(session) => {
                 session.ping_number = session.ping_number.wrapping_add(1);
@@ -276,6 +315,26 @@ impl Connection {
         self.output.extend_from_slice(last);
         self.closed = true;
     }
+}
+
+#[cfg(test)]
+pub(crate) fn client_frame(first: u8, data: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![first];
+    match data.len() {
+        0..=125 => bytes.push(0x80 | data.len() as u8),
+        126..=65535 => {
+            bytes.push(0xfe);
+            bytes.extend((data.len() as u16).to_be_bytes());
+        }
+        _ => {
+            bytes.push(0xff);
+            bytes.extend((data.len() as u64).to_be_bytes());
+        }
+    }
+    let mask = [0x17, 0x63, 0xdb, 0x9a];
+    bytes.extend(mask);
+    bytes.extend(data.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+    bytes
 }
 
 #[cfg(test)]
@@ -326,7 +385,7 @@ mod tests {
     }
 
     fn client_frame(opcode: u8, data: &[u8]) -> Vec<u8> {
-        crate::websocket::client_frame(0x80 | opcode, data)
+        super::client_frame(0x80 | opcode, data)
     }
 
     fn server_frames(mut bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
@@ -448,8 +507,29 @@ mod tests {
         let request = String::from_utf8(UPGRADE.to_vec()).unwrap();
         let (sent, closed) = respond(request.replace("Version: 13", "Version: 12").as_bytes());
         assert!(sent.starts_with("HTTP/1.1 426 ") && closed);
-        let (sent, closed) = respond(request.replace("Host: localhost\r\n", "").as_bytes());
-        assert!(sent.starts_with("HTTP/1.1 400 ") && closed);
+        for bad in [
+            request.replace("1.1", "1.0"),
+            request.replace("Host: localhost\r\n", ""),
+            request.replace("localhost", "[::1]:bad"),
+            request.replace("localhost", "localhost\r\nHost: localhost"),
+            request.replace("Host:", "Host :"),
+            request.replace("Upgrade: websocket", "Upgrade: ws"),
+            request.replace("Connection: Upgrade", "Connection: keep-alive"),
+            request.replace("ZQ==", "ZR=="),
+            request.replace("Version: 13", "Version: 13\r\nSec-WebSocket-Version: 13"),
+            request.replace("Host:", "Content-Length: 1\r\nHost:"),
+            request.replace("Host:", "Transfer-Encoding: chunked\r\nHost:"),
+        ] {
+            let (sent, closed) = respond(bad.as_bytes());
+            assert!(sent.starts_with("HTTP/1.1 400 ") && closed, "{bad}");
+        }
+        let offered = request.replace(
+            "Host:",
+            "Sec-WebSocket-Extensions: permessage-deflate\r\nHost:",
+        );
+        let (sent, closed) = respond(offered.as_bytes());
+        assert!(sent.starts_with("HTTP/1.1 101 ") && !closed);
+        assert!(!sent.contains("Sec-WebSocket-Extensions"));
     }
 
     #[test]
@@ -518,6 +598,75 @@ mod tests {
     }
 
     #[test]
+    fn oversized_commands_are_correlated_and_the_connection_remains_open() {
+        use nostrwire::RelayMessage;
+
+        let mut relay = Relay::new();
+        let mut connection = open(&mut relay, 0);
+        let mut send = |text: &str| {
+            let replies = texts(&feed(
+                &mut connection,
+                &mut relay,
+                &client_frame(1, text.as_bytes()),
+                0,
+            ));
+            assert!(!connection.is_closed());
+            let [reply] = replies.as_slice() else {
+                panic!("expected one reply")
+            };
+            RelayMessage::parse(reply).unwrap()
+        };
+        let mut publish = format!(r#"["EVENT",{}]"#, validation_event());
+        publish.extend(core::iter::repeat_n(' ', 64 * 1024 - publish.len()));
+        let id = nostrwire::hex::decode(
+            "31f288de23b658ab23d5ace91e97d883e9f730dc4750b5ecf34033768028088f",
+        )
+        .unwrap();
+        assert!(
+            matches!(send(&publish), RelayMessage::Ok {id: got, accepted: true, ..} if got == id)
+        );
+        publish.push(' ');
+        assert!(
+            matches!(send(&publish), RelayMessage::Ok {id: got, accepted: false, message, ..} if got == id && message.starts_with("invalid:"))
+        );
+
+        let filters = [r#"{"limit":0}"#; 200].join(",");
+        assert!(
+            matches!(send(&format!(r#"["REQ","s",{filters}]"#)), RelayMessage::Eose {subscription, ..} if subscription == "s")
+        );
+        assert!(
+            matches!(send(&format!(r#"["REQ","s",{filters},{{}}]"#)), RelayMessage::Closed {subscription, message, ..} if subscription == "s" && message == "invalid: too many filters")
+        );
+        assert!(
+            matches!(send(r#"["REQ","next",{"limit":0}]"#), RelayMessage::Eose {subscription, ..} if subscription == "next")
+        );
+        assert!(matches!(
+            send(&format!(r#"["COUNT","next",{filters},{{}}]"#)),
+            RelayMessage::Notice(_)
+        ));
+        assert_eq!(relay.stats().subscriptions, 1);
+    }
+
+    #[test]
+    fn websocket_limit_applies_across_fragments() {
+        let mut relay = Relay::new();
+        let mut connection = open(&mut relay, 0);
+        let mut text = br#"["CLOSE","s"]"#.to_vec();
+        text.resize(MAX_MESSAGE_BYTES, b' ');
+        assert!(feed(&mut connection, &mut relay, &client_frame(1, &text), 0).is_empty());
+        assert!(!connection.is_closed());
+        let first = super::client_frame(0x01, &text);
+        assert!(feed(&mut connection, &mut relay, &first, 0).is_empty());
+        let sent = feed(
+            &mut connection,
+            &mut relay,
+            &super::client_frame(0x80, b" "),
+            0,
+        );
+        assert_eq!(close_code(&sent), 1009);
+    }
+
+    #[test]
     fn close_frames() {
         let mut relay = Relay::new();
         let mut connection = open(&mut relay, 0);
@@ -558,6 +707,14 @@ mod tests {
         assert_eq!(server_frames(&sent), [(9, 2u32.to_be_bytes().to_vec())]);
         assert!(!connection.is_closed());
 
+        // A stale Pong does not acknowledge the second Ping or trigger a reply.
+        let sent = feed(
+            &mut connection,
+            &mut relay,
+            &client_frame(10, &1u32.to_be_bytes()),
+            121_010,
+        );
+        assert!(sent.is_empty());
         connection.handle_timeout(181_000);
         let sent = drain(&mut connection, &mut relay);
         assert_eq!(close_code(&sent), 1001);

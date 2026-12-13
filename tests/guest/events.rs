@@ -61,10 +61,7 @@ fn history_filters() {
         r##"{{"authors":[{author}],"kinds":[1],"#Z":["topic"],"#t":["absent","two"],"#p":[{recipient}],"#e":[{reference}],"since":{timestamp},"until":{timestamp}}}"##
     );
     assert_eq!(subscribe(&mut ws, "q", &[&combined]), tied);
-    let later = crate::json::Parser::new(other.field("created_at"))
-        .integer::<u64>()
-        .unwrap()
-        + 1;
+    let later = other.field("created_at").parse::<u64>().unwrap() + 1;
     for (field, value) in [
         ("ids", "[]"),
         ("authors", "[]"),

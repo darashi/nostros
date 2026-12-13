@@ -1,9 +1,5 @@
 extern crate alloc;
 
-// The signer in `fixture` uses SHA-256 and checks its signatures, but not SHA-1.
-#[allow(dead_code, unused_imports)]
-#[path = "../../src/crypto/mod.rs"]
-mod crypto;
 mod events;
 mod fixture;
 mod ipv6;

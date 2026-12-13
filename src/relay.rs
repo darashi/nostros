@@ -1,3 +1,4 @@
+use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -5,12 +6,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::borrow::Borrow;
 use core::cmp::{Ordering, Reverse};
-use core::mem::size_of;
+use core::mem::{size_of, size_of_val};
 use core::ops::Bound::{Excluded, Unbounded};
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use crate::json::quote;
-use crate::protocol::{Command, Event, Filter, Rejection};
+use nostrwire::{
+    ClientMessage, Event, Filter, Filters, KindClass, RelayMessage, SortedSet, SubscriptionId, Tag,
+    TagName,
+};
 
 const MAX_EVENTS: usize = 4096;
 pub(crate) const MAX_RESIDENT_BYTES: usize = 16 * 1024 * 1024;
@@ -31,7 +34,7 @@ const RECENT_EPHEMERAL_IDS: usize = 1024;
 // in-flight response still holds its payload. Index overhead is charged
 // conservatively for the same lifetime.
 struct Stored {
-    event: Event,
+    event: Arc<Event>,
     // Admission order, which separates a subscription's history from its live events.
     sequence: u64,
     payload_bytes: usize,
@@ -47,11 +50,11 @@ impl Drop for Stored {
 
 // Indexes walk events newest first; equal timestamps put the smaller ID first.
 trait Key {
-    fn key(&self) -> (Reverse<i64>, &str);
+    fn key(&self) -> (Reverse<i64>, &[u8; 32]);
 }
 
 impl Key for Stored {
-    fn key(&self) -> (Reverse<i64>, &str) {
+    fn key(&self) -> (Reverse<i64>, &[u8; 32]) {
         (Reverse(self.event.created_at), &self.event.id)
     }
 }
@@ -60,11 +63,11 @@ impl Key for Stored {
 // survives that event's removal.
 struct Position {
     created_at: i64,
-    id: String,
+    id: [u8; 32],
 }
 
 impl Key for Position {
-    fn key(&self) -> (Reverse<i64>, &str) {
+    fn key(&self) -> (Reverse<i64>, &[u8; 32]) {
         (Reverse(self.created_at), &self.id)
     }
 }
@@ -116,24 +119,65 @@ impl PartialEq for Stored {
 impl Eq for Stored {}
 
 type Posting = BTreeSet<Arc<Stored>>;
-type Coordinate = (u16, String, String);
+type Coordinate = (u16, [u8; 32], String);
 
 fn coordinate(event: &Event) -> Option<Coordinate> {
-    let identifier = match event.kind {
-        0 | 3 | 10000..=19999 => "",
-        30000..=39999 => event.d_tag(),
+    let identifier = match KindClass::of(event.kind) {
+        KindClass::Replaceable => "",
+        KindClass::Addressable => event
+            .tags
+            .iter()
+            .find(|tag| tag.name() == "d")
+            .and_then(|tag| tag.values().first())
+            .map_or("", String::as_str),
         _ => return None,
     };
-    Some((event.kind, event.pubkey.clone(), String::from(identifier)))
+    Some((event.kind, event.pubkey, String::from(identifier)))
 }
 
-fn indexed_tags(event: &Event) -> impl Iterator<Item = (u8, &String)> {
-    event.tags.iter().filter_map(|tag| {
-        let [name] = tag.first()?.as_bytes() else {
-            return None;
-        };
-        name.is_ascii_alphabetic().then_some((*name, tag.get(1)?))
-    })
+fn indexed_tags(event: &Event) -> impl Iterator<Item = (TagName, &String)> {
+    event
+        .tags
+        .iter()
+        .filter_map(|tag| Some((TagName::new(tag.name()).ok()?, tag.values().first()?)))
+}
+
+fn event_bytes(event: &Event) -> usize {
+    size_of::<Event>()
+        + event.content.capacity()
+        + event.tags.capacity() * size_of::<Tag>()
+        + event
+            .tags
+            .iter()
+            .map(|tag| {
+                // Tag exposes a slice. Allow for its backing vector's spare capacity.
+                tag.len().next_power_of_two().max(4) * size_of::<String>()
+                    + tag.iter().map(String::capacity).sum::<usize>()
+            })
+            .sum::<usize>()
+}
+
+// A B-tree node holds up to 11 entries. Allow for half-full nodes, the root
+// and the child pointers of internal nodes when estimating resident filters.
+fn tree_bytes<T>(len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    (1 + len / 5) * (11 * size_of::<T>() + 14 * size_of::<usize>())
+}
+
+fn filter_bytes(filter: &Filter) -> usize {
+    filter.ids.as_deref().map_or(0, size_of_val)
+        + filter.authors.as_deref().map_or(0, size_of_val)
+        + filter.kinds.as_deref().map_or(0, size_of_val)
+        + tree_bytes::<(TagName, SortedSet<String>)>(filter.tags.len())
+        + filter
+            .tags
+            .values()
+            .map(|values| {
+                size_of_val(&values[..]) + values.iter().map(String::capacity).sum::<usize>()
+            })
+            .sum::<usize>()
 }
 
 struct IndexedRow {
@@ -145,10 +189,10 @@ struct IndexedRow {
 
 struct Store {
     chronological: Posting,
-    ids: BTreeMap<String, IndexedRow>,
-    authors: BTreeMap<String, Posting>,
+    ids: BTreeMap<[u8; 32], IndexedRow>,
+    authors: BTreeMap<[u8; 32], Posting>,
     kinds: BTreeMap<u16, Posting>,
-    tags: BTreeMap<u8, BTreeMap<String, Posting>>,
+    tags: BTreeMap<TagName, BTreeMap<String, Posting>>,
     coordinates: BTreeMap<Coordinate, Arc<Stored>>,
 }
 
@@ -168,7 +212,7 @@ impl Store {
         let event = &row.event;
         self.chronological.insert(row.clone());
         self.authors
-            .entry(event.pubkey.clone())
+            .entry(event.pubkey)
             .or_default()
             .insert(row.clone());
         self.kinds
@@ -192,8 +236,7 @@ impl Store {
             self.coordinates.insert(address, row.clone());
             index_refs += 1;
         }
-        self.ids
-            .insert(event.id.clone(), IndexedRow { row, index_refs });
+        self.ids.insert(event.id, IndexedRow { row, index_refs });
     }
 
     fn remove(&mut self, row: &Arc<Stored>) {
@@ -334,41 +377,20 @@ pub enum DeliveryError {
 }
 
 enum Message {
-    Event(Arc<str>, Arc<Stored>),
-    Eose(Arc<str>),
-    Ok(String, bool, &'static str),
-    Closed(String, &'static str),
-    Notice(&'static str),
+    Event(SubscriptionId, Arc<Stored>),
+    Eose(SubscriptionId),
+    Json(String),
 }
 
 impl Reply {
-    pub fn to_json(&self) -> String {
-        let (name, first): (&str, &str) = match &self.0 {
-            Message::Event(sub, _) => ("EVENT", sub),
-            Message::Eose(sub) => ("EOSE", sub),
-            Message::Ok(id, ..) => ("OK", id),
-            Message::Closed(sub, _) => ("CLOSED", sub),
-            Message::Notice(reason) => ("NOTICE", reason),
-        };
-        let mut out = alloc::format!("[\"{name}\",");
-        quote(&mut out, first);
+    pub fn to_json(&self) -> Cow<'_, str> {
         match &self.0 {
-            Message::Event(_, row) => {
-                out.push(',');
-                row.event.write_json(&mut out);
-            }
-            Message::Ok(_, accepted, reason) => {
-                out.push_str(if *accepted { ",true," } else { ",false," });
-                quote(&mut out, reason);
-            }
-            Message::Closed(_, reason) => {
-                out.push(',');
-                quote(&mut out, reason);
-            }
-            Message::Eose(_) | Message::Notice(_) => (),
+            Message::Event(sub, row) => RelayMessage::event(sub.clone(), row.event.clone())
+                .to_json()
+                .into(),
+            Message::Eose(sub) => RelayMessage::eose(sub.clone()).to_json().into(),
+            Message::Json(json) => json.as_str().into(),
         }
-        out.push(']');
-        out
     }
 
     fn bytes(&self) -> usize {
@@ -376,21 +398,20 @@ impl Reply {
             + match &self.0 {
                 Message::Event(sub, row) => sub.len() + row.payload_bytes,
                 Message::Eose(sub) => sub.len(),
-                Message::Ok(id, ..) | Message::Closed(id, _) => id.capacity(),
-                Message::Notice(_) => 0,
+                Message::Json(json) => json.capacity(),
             }
     }
 
     fn belongs_to_subscription(&self, id: &str) -> bool {
         match &self.0 {
-            Message::Event(sub, _) | Message::Eose(sub) => sub.as_ref() == id,
-            _ => false,
+            Message::Event(sub, _) | Message::Eose(sub) => sub == id,
+            Message::Json(_) => false,
         }
     }
 }
 
 struct Subscription {
-    filters: Vec<Filter>,
+    filters: Filters,
     // Memory charged against the connection's filter budget.
     bytes: usize,
     phase: Phase,
@@ -422,29 +443,21 @@ impl Replay {
                 *remaining -= 1;
             }
         }
-        match &mut self.after {
-            Some(position) => {
-                position.created_at = row.event.created_at;
-                position.id.clone_from(&row.event.id);
-            }
-            None => {
-                self.after = Some(Position {
-                    created_at: row.event.created_at,
-                    id: row.event.id.clone(),
-                });
-            }
-        }
+        self.after = Some(Position {
+            created_at: row.event.created_at,
+            id: row.event.id,
+        });
     }
 }
 
 #[derive(Default)]
 struct Session {
-    subscriptions: BTreeMap<Arc<str>, Subscription>,
+    subscriptions: BTreeMap<SubscriptionId, Subscription>,
     filter_bytes: usize,
     queue: VecDeque<Reply>,
     queued_bytes: usize,
     // The replaying subscription served last, so the next refill starts after it.
-    rotation: Option<Arc<str>>,
+    rotation: Option<SubscriptionId>,
     failure: Option<DeliveryError>,
 }
 
@@ -531,7 +544,7 @@ impl Session {
         {
             return;
         }
-        let mut order: Vec<Arc<str>> = self
+        let mut order: Vec<SubscriptionId> = self
             .subscriptions
             .iter()
             .filter(|(_, s)| matches!(s.phase, Phase::Replaying(_)))
@@ -558,7 +571,7 @@ impl Session {
     // `EOSE` once the walk is done. The first event may exceed `bytes` if the
     // queue's room takes it, so every turn makes progress.
     #[allow(clippy::mutable_key_type)]
-    fn replay(&mut self, store: &Store, sub: &Arc<str>, size: usize, bytes: usize) {
+    fn replay(&mut self, store: &Store, sub: &SubscriptionId, size: usize, bytes: usize) {
         let Some(subscription) = self.subscriptions.get_mut(sub) else {
             return;
         };
@@ -605,8 +618,8 @@ pub struct Stats {
 pub struct Relay {
     store: Store,
     budget: Option<Arc<AtomicUsize>>,
-    ephemeral_ids: BTreeSet<Arc<str>>,
-    ephemeral_order: VecDeque<Arc<str>>,
+    ephemeral_ids: BTreeSet<[u8; 32]>,
+    ephemeral_order: VecDeque<[u8; 32]>,
     sessions: BTreeMap<usize, Session>,
     next_session: usize,
     admitted: u64,
@@ -660,46 +673,46 @@ impl Relay {
         session.next(&self.store, crate::heap::under_pressure())
     }
 
-    pub fn reject(&mut self, id: usize, error: Rejection) {
+    pub fn reject(&mut self, id: usize, error: RelayMessage) {
         let Some(session) = self.sessions.get_mut(&id) else {
             return;
         };
-        let response = match error {
-            Rejection::Event(event, reason) => {
-                self.rejected += 1;
-                Message::Ok(event, false, reason)
+        if let RelayMessage::Closed { subscription, .. } = &error {
+            session.close(subscription);
+        }
+        self.rejected += u64::from(matches!(
+            error,
+            RelayMessage::Ok {
+                accepted: false,
+                ..
             }
-            Rejection::Req(sub, reason) => {
-                session.close(&sub);
-                Message::Closed(sub, reason)
-            }
-            Rejection::Notice(reason) => Message::Notice(reason),
-        };
-        session.enqueue(response);
+        ));
+        session.enqueue(Message::Json(error.to_json()));
     }
 
-    pub fn handle(&mut self, id: usize, command: Command) {
+    pub fn handle(&mut self, id: usize, command: ClientMessage) {
         let Some(session) = self.sessions.get_mut(&id).filter(|s| s.failure.is_none()) else {
             return;
         };
         match command {
-            Command::Close(sub) => session.close(&sub),
-            Command::Req(sub, filters) => {
+            ClientMessage::Close(sub) => session.close(&sub),
+            ClientMessage::Req {
+                subscription: sub,
+                filters,
+            } => {
                 session.close(&sub);
-                let bytes = sub.capacity()
-                    + filters.iter().map(Filter::memory_bytes).sum::<usize>()
-                    + (filters.capacity() - filters.len()) * size_of::<Filter>()
-                    // The replay state: per-filter limits and a cursor with its event ID.
+                let bytes = sub.len()
+                    + filters.iter().map(filter_bytes).sum::<usize>()
+                    + filters.capacity() * size_of::<Filter>()
                     + size_of::<Subscription>()
                     + filters.len() * size_of::<usize>()
-                    + size_of::<Position>()
-                    + 64;
+                    + size_of::<Position>();
                 if session.subscriptions.len() >= MAX_SUBSCRIPTIONS
                     || session.filter_bytes + bytes > MAX_FILTER_BYTES
                 {
-                    session.enqueue(Message::Closed(
-                        sub,
-                        "restricted: subscription capacity reached",
+                    session.enqueue(Message::Json(
+                        RelayMessage::closed(sub, "restricted: subscription capacity reached")
+                            .to_json(),
                     ));
                     return;
                 }
@@ -708,15 +721,16 @@ impl Relay {
                     remaining: filters
                         .iter()
                         .map(|f| {
-                            f.limit
-                                .map_or(MAX_FILTER_LIMIT, |n| n.min(MAX_FILTER_LIMIT))
+                            f.limit.map_or(MAX_FILTER_LIMIT, |n| {
+                                n.min(MAX_FILTER_LIMIT as u64) as usize
+                            })
                         })
                         .collect(),
                     admitted_before: self.admitted,
                 };
                 session.filter_bytes += bytes;
                 session.subscriptions.insert(
-                    Arc::from(sub),
+                    sub,
                     Subscription {
                         filters,
                         bytes,
@@ -725,8 +739,8 @@ impl Relay {
                 );
                 session.refill(&self.store, true);
             }
-            Command::Event(event) => {
-                let event_id = event.id.clone();
+            ClientMessage::Event(event) => {
+                let event_id = event.id;
                 let outcome = self.admit(event);
                 let (accepted, reason) = match &outcome {
                     Ok(Some(_)) => (true, ""),
@@ -734,16 +748,15 @@ impl Relay {
                     Err(reason) => (false, *reason),
                 };
                 self.rejected += u64::from(!accepted);
-                self.sessions
-                    .get_mut(&id)
-                    .unwrap()
-                    .enqueue(Message::Ok(event_id, accepted, reason));
+                self.sessions.get_mut(&id).unwrap().enqueue(Message::Json(
+                    RelayMessage::ok(event_id, accepted, reason).to_json(),
+                ));
                 if let Ok(Some(row)) = outcome {
                     for session in self.sessions.values_mut().filter(|s| s.failure.is_none()) {
                         let matching: Vec<_> = session
                             .subscriptions
                             .iter()
-                            .filter(|(_, s)| s.filters.iter().any(|f| f.matches(&row.event)))
+                            .filter(|(_, s)| s.filters.matches(&row.event))
                             .map(|(sub, _)| sub.clone())
                             .collect();
                         for sub in matching {
@@ -752,15 +765,17 @@ impl Relay {
                     }
                 }
             }
+            _ => session.enqueue(Message::Json(
+                RelayMessage::notice("unsupported: unknown client command").to_json(),
+            )),
         }
     }
 
     fn admit(&mut self, event: Event) -> Result<Option<Arc<Stored>>, &'static str> {
-        if self.store.ids.contains_key(&event.id) || self.ephemeral_ids.contains(event.id.as_str())
-        {
+        if self.store.ids.contains_key(&event.id) || self.ephemeral_ids.contains(&event.id) {
             return Ok(None);
         }
-        let ephemeral = (20000..30000).contains(&event.kind);
+        let ephemeral = KindClass::of(event.kind) == KindClass::Ephemeral;
         let address = coordinate(&event);
         let previous = address
             .as_ref()
@@ -773,7 +788,7 @@ impl Relay {
             return Err("invalid: a newer event already exists at this address");
         }
 
-        let payload_bytes = event.memory_bytes();
+        let payload_bytes = event_bytes(&event);
         let charge = if ephemeral {
             payload_bytes + 128
         } else {
@@ -830,7 +845,7 @@ impl Relay {
         }
         budget.fetch_add(charge, Relaxed);
         let row = Arc::new(Stored {
-            event,
+            event: Arc::new(event),
             sequence: self.admitted,
             payload_bytes,
             charge,
@@ -838,8 +853,8 @@ impl Relay {
         });
         self.admitted += 1;
         if ephemeral {
-            let id: Arc<str> = Arc::from(row.event.id.as_str());
-            self.ephemeral_ids.insert(id.clone());
+            let id = row.event.id;
+            self.ephemeral_ids.insert(id);
             self.ephemeral_order.push_back(id);
             if self.ephemeral_order.len() > RECENT_EPHEMERAL_IDS {
                 let oldest = self.ephemeral_order.pop_front().unwrap();
@@ -855,17 +870,21 @@ impl Relay {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::format;
+    fn id(sequence: usize) -> [u8; 32] {
+        let mut id = [0; 32];
+        id[24..].copy_from_slice(&(sequence as u64).to_be_bytes());
+        id
+    }
 
     fn event(sequence: usize, kind: u16) -> Event {
         Event {
-            id: format!("{sequence:064x}"),
-            pubkey: "0".repeat(64),
+            id: id(sequence),
+            pubkey: [0; 32],
             created_at: sequence as i64,
             kind,
             tags: Vec::new(),
             content: String::new(),
-            sig: "0".repeat(128),
+            sig: [0; 64],
         }
     }
 
@@ -874,7 +893,7 @@ mod tests {
         let mut relay = Relay::new();
         for sequence in 1..=MAX_EVENTS {
             let mut row = event(sequence, 10001);
-            row.pubkey.clone_from(&row.id);
+            row.pubkey = row.id;
             relay.admit(row).unwrap();
         }
         assert!(relay.admit(event(0, 1)).is_err());
@@ -900,7 +919,7 @@ mod tests {
         let retained = pinned.len();
         assert!(retained < MAX_EVENTS - 1);
         assert_eq!(relay.store.ids.len(), retained);
-        let oldest = pinned.pop_front().unwrap().event.id.clone();
+        let oldest = pinned.pop_front().unwrap().event.id;
         let mut recent = event(MAX_EVENTS, 1);
         recent.content = "x".repeat(32 * 1024);
         relay.admit(recent).unwrap();
@@ -949,10 +968,39 @@ mod tests {
 
     fn kinds(kinds: &[u16], limit: Option<usize>) -> Filter {
         Filter {
-            kinds: Some(kinds.to_vec()),
-            limit,
+            kinds: Some(kinds.iter().copied().collect()),
+            limit: limit.map(|n| n as u64),
             ..Filter::default()
         }
+    }
+
+    #[test]
+    fn subscription_budget_counts_packed_filter_values() {
+        let mut relay = Relay::new();
+        let reader = relay.connect().unwrap();
+        // Each set uses 64 KiB, plus the subscription's bookkeeping.
+        let filter = Filter {
+            kinds: Some((0..32_768).collect()),
+            limit: Some(0),
+            ..Filter::default()
+        };
+        let request = |n| {
+            ClientMessage::req(
+                SubscriptionId::new(format!("s{n}")).unwrap(),
+                vec![filter.clone()],
+            )
+        };
+        for n in 0..16 {
+            relay.handle(reader, request(n));
+        }
+        assert_eq!(relay.stats().subscriptions, 15);
+        assert!(!relay.sessions[&reader].subscriptions.contains_key("s15"));
+        relay.handle(
+            reader,
+            ClientMessage::close(SubscriptionId::new("s0").unwrap()),
+        );
+        relay.handle(reader, request(15));
+        assert!(relay.sessions[&reader].subscriptions.contains_key("s15"));
     }
 
     // Events 1..=n spread round-robin over `classes` regular kinds, and one
@@ -984,10 +1032,13 @@ mod tests {
         admit_spread(&mut relay, stored, 2);
         let reader = relay.connect().unwrap();
         let writer = relay.connect().unwrap();
-        relay.handle(reader, Command::Req("s".into(), spread(2)));
+        relay.handle(
+            reader,
+            ClientMessage::req(SubscriptionId::new("s").unwrap(), spread(2)),
+        );
         // Only one queue's worth of history is pinned at a time.
         assert!(relay.sessions[&reader].queue.len() <= MAX_REPLIES - LIVE_RESERVE_REPLIES);
-        relay.handle(writer, Command::Event(event(stored + 1, 1000)));
+        relay.handle(writer, ClientMessage::Event(event(stored + 1, 1000)));
         let replies = drain(&mut relay, reader);
         let (events, complete) = received(&replies, "s");
         assert!(complete);
@@ -1010,7 +1061,10 @@ mod tests {
             ("over", Some(1000), 201),
             ("ten", Some(10), 691),
         ] {
-            relay.handle(reader, Command::Req(sub.into(), vec![kinds(&[1], limit)]));
+            relay.handle(
+                reader,
+                ClientMessage::req(SubscriptionId::new(sub).unwrap(), vec![kinds(&[1], limit)]),
+            );
             let replies = drain(&mut relay, reader);
             assert_eq!(
                 received(&replies, sub),
@@ -1027,7 +1081,10 @@ mod tests {
         let reader = relay.connect().unwrap();
         // The even events, all 500 of kind 1000, and the newest 500 of either kind.
         let filters = vec![kinds(&[1000], None), kinds(&[1000, 1001], None)];
-        relay.handle(reader, Command::Req("s".into(), filters));
+        relay.handle(
+            reader,
+            ClientMessage::req(SubscriptionId::new("s").unwrap(), filters),
+        );
         let replies = drain(&mut relay, reader);
         let expected: Vec<_> = newest_first(1..=1000)
             .into_iter()
@@ -1044,11 +1101,17 @@ mod tests {
         let reader = relay.connect().unwrap();
         relay.handle(
             reader,
-            Command::Req("odd".into(), vec![kinds(&[1001], None)]),
+            ClientMessage::req(
+                SubscriptionId::new("odd").unwrap(),
+                vec![kinds(&[1001], None)],
+            ),
         );
         // Two filters of 275 each make 550, more than a page.
         let newest = vec![kinds(&[1000], Some(275)), kinds(&[1001], Some(275))];
-        relay.handle(reader, Command::Req("all".into(), newest));
+        relay.handle(
+            reader,
+            ClientMessage::req(SubscriptionId::new("all").unwrap(), newest),
+        );
         let replies = drain(&mut relay, reader);
         let odd: Vec<_> = (1..=600).rev().filter(|n| n % 2 == 1).collect();
         assert_eq!(received(&replies, "odd"), (odd, true));
@@ -1060,11 +1123,17 @@ mod tests {
         let mut relay = Relay::new();
         admit_spread(&mut relay, 1000, 2);
         let reader = relay.connect().unwrap();
-        relay.handle(reader, Command::Req("big".into(), spread(2)));
+        relay.handle(
+            reader,
+            ClientMessage::req(SubscriptionId::new("big").unwrap(), spread(2)),
+        );
         assert!(relay.next(reader).unwrap().is_some());
         relay.handle(
             reader,
-            Command::Req("late".into(), vec![kinds(&[1000, 1001], Some(300))]),
+            ClientMessage::req(
+                SubscriptionId::new("late").unwrap(),
+                vec![kinds(&[1000, 1001], Some(300))],
+            ),
         );
         let replies = drain(&mut relay, reader);
         assert_eq!(received(&replies, "big"), (newest_first(1..=999), true));
@@ -1077,7 +1146,10 @@ mod tests {
         admit_spread(&mut relay, 2000, 4);
         let reader = relay.connect().unwrap();
         for sub in ["a", "b", "c"] {
-            relay.handle(reader, Command::Req(sub.into(), spread(4)));
+            relay.handle(
+                reader,
+                ClientMessage::req(SubscriptionId::new(sub).unwrap(), spread(4)),
+            );
         }
         let replies = drain(&mut relay, reader);
         let first = |sub: &str| replies.iter().position(|(s, _)| s == sub).unwrap();
@@ -1111,13 +1183,19 @@ mod tests {
         }
         let reader = relay.connect().unwrap();
         for sub in ["a", "b", "c"] {
-            relay.handle(reader, Command::Req(sub.into(), vec![Filter::default()]));
+            relay.handle(
+                reader,
+                ClientMessage::req(SubscriptionId::new(sub).unwrap(), vec![Filter::default()]),
+            );
         }
         let live_only = Filter {
             limit: Some(0),
             ..Filter::default()
         };
-        relay.handle(reader, Command::Req("z".into(), vec![live_only]));
+        relay.handle(
+            reader,
+            ClientMessage::req(SubscriptionId::new("z").unwrap(), vec![live_only]),
+        );
         let replies = drain(&mut relay, reader);
         let position = |reply: (&str, Option<i64>)| {
             replies
@@ -1156,13 +1234,19 @@ mod tests {
         // The first page spends the kind 1 limit of "spent" while its kind 2
         // filter, and all of "all", remain to replay.
         let spent = vec![kinds(&[1], Some(10)), kinds(&[2], None)];
-        relay.handle(reader, Command::Req("spent".into(), spent));
-        relay.handle(reader, Command::Req("all".into(), vec![Filter::default()]));
+        relay.handle(
+            reader,
+            ClientMessage::req(SubscriptionId::new("spent").unwrap(), spent),
+        );
+        relay.handle(
+            reader,
+            ClientMessage::req(SubscriptionId::new("all").unwrap(), vec![Filter::default()]),
+        );
         assert!(relay.next(reader).unwrap().is_some());
         // A backdated event lands in the part neither walk has reached, beside
         // a current one and an ephemeral one.
         for live in [event(0, 1), event(1000, 1), event(1001, 20001)] {
-            relay.handle(writer, Command::Event(live));
+            relay.handle(writer, ClientMessage::Event(live));
         }
         let mut replies = vec![(String::from("spent"), Some(500))];
         replies.extend(drain(&mut relay, reader));
@@ -1208,16 +1292,25 @@ mod tests {
         let mut relay = Relay::new();
         admit_spread(&mut relay, 1000, 2);
         let reader = relay.connect().unwrap();
-        relay.handle(reader, Command::Req("s".into(), spread(2)));
+        relay.handle(
+            reader,
+            ClientMessage::req(SubscriptionId::new("s").unwrap(), spread(2)),
+        );
         assert!(relay.next(reader).unwrap().is_some());
-        relay.handle(reader, Command::Close("s".into()));
+        relay.handle(
+            reader,
+            ClientMessage::close(SubscriptionId::new("s").unwrap()),
+        );
         assert!(relay.next(reader).unwrap().is_none());
         let session = &relay.sessions[&reader];
         assert!(session.subscriptions.is_empty());
         assert_eq!((session.queued_bytes, session.filter_bytes), (0, 0));
         assert_nothing_pinned(&relay);
         // Reusing the ID starts a fresh replay.
-        relay.handle(reader, Command::Req("s".into(), spread(2)));
+        relay.handle(
+            reader,
+            ClientMessage::req(SubscriptionId::new("s").unwrap(), spread(2)),
+        );
         let replies = drain(&mut relay, reader);
         assert_eq!(received(&replies, "s"), (newest_first(1..=1000), true));
     }
@@ -1227,7 +1320,7 @@ mod tests {
         let mut relay = Relay::new();
         let replaceable = |sequence: usize, author: usize| {
             let mut row = event(sequence, 10002 + (author % 2) as u16);
-            row.pubkey = format!("{author:064x}");
+            row.pubkey = id(author);
             row
         };
         for sequence in 1..=1000 {
@@ -1236,10 +1329,13 @@ mod tests {
         let reader = relay.connect().unwrap();
         let writer = relay.connect().unwrap();
         let filters = vec![kinds(&[10002], None), kinds(&[10003], None)];
-        relay.handle(reader, Command::Req("s".into(), filters));
+        relay.handle(
+            reader,
+            ClientMessage::req(SubscriptionId::new("s").unwrap(), filters),
+        );
         // Replace one event already queued and one the walk has not reached.
-        relay.handle(writer, Command::Event(replaceable(2000, 990)));
-        relay.handle(writer, Command::Event(replaceable(2001, 5)));
+        relay.handle(writer, ClientMessage::Event(replaceable(2000, 990)));
+        relay.handle(writer, ClientMessage::Event(replaceable(2001, 5)));
         let replies = drain(&mut relay, reader);
         let (events, complete) = received(&replies, "s");
         assert!(complete);
@@ -1258,15 +1354,18 @@ mod tests {
         let mut relay = Relay::new();
         let reader = relay.connect().unwrap();
         let writer = relay.connect().unwrap();
-        relay.handle(reader, Command::Req("s".into(), vec![Filter::default()]));
-        relay.handle(writer, Command::Event(event(1, 1)));
-        relay.handle(writer, Command::Event(event(1, 1)));
-        relay.handle(writer, Command::Event(event(3, 0)));
+        relay.handle(
+            reader,
+            ClientMessage::req(SubscriptionId::new("s").unwrap(), vec![Filter::default()]),
+        );
+        relay.handle(writer, ClientMessage::Event(event(1, 1)));
+        relay.handle(writer, ClientMessage::Event(event(1, 1)));
+        relay.handle(writer, ClientMessage::Event(event(3, 0)));
         // An older profile of the same author is outranked by the stored one.
-        relay.handle(writer, Command::Event(event(2, 0)));
+        relay.handle(writer, ClientMessage::Event(event(2, 0)));
         relay.reject(
             writer,
-            Rejection::Event(event(4, 1).id, "invalid: bad signature"),
+            RelayMessage::ok(event(4, 1).id, false, "invalid: bad signature"),
         );
         let stats = relay.stats();
         assert_eq!(stats.sessions, 2);
@@ -1284,12 +1383,18 @@ mod tests {
         let reader = relay.connect().unwrap();
         let writer = relay.connect().unwrap();
         relay.admit(event(1, 1)).unwrap();
-        relay.handle(reader, Command::Req("s".into(), vec![Filter::default()]));
+        relay.handle(
+            reader,
+            ClientMessage::req(SubscriptionId::new("s").unwrap(), vec![Filter::default()]),
+        );
         relay.reject(
             reader,
-            Rejection::Req("s".into(), "invalid: malformed filter"),
+            RelayMessage::closed(
+                SubscriptionId::new("s").unwrap(),
+                "invalid: malformed filter",
+            ),
         );
-        relay.handle(writer, Command::Event(event(2, 1)));
+        relay.handle(writer, ClientMessage::Event(event(2, 1)));
         assert_eq!(
             relay.next(reader).unwrap().unwrap().to_json(),
             r#"["CLOSED","s","invalid: malformed filter"]"#
@@ -1303,7 +1408,13 @@ mod tests {
     fn memory_pressure_releases_backlogs_and_preserves_idle_subscriptions() {
         let mut relay = Relay::new();
         let reader = relay.connect().unwrap();
-        relay.handle(reader, Command::Req("live".into(), vec![Filter::default()]));
+        relay.handle(
+            reader,
+            ClientMessage::req(
+                SubscriptionId::new("live").unwrap(),
+                vec![Filter::default()],
+            ),
+        );
         assert!(matches!(
             relay.next(reader).unwrap().unwrap().0,
             Message::Eose(_)
@@ -1315,7 +1426,7 @@ mod tests {
         assert!(session.subscriptions.contains_key("live"));
 
         let writer = relay.connect().unwrap();
-        relay.handle(writer, Command::Event(event(1, 20001)));
+        relay.handle(writer, ClientMessage::Event(event(1, 20001)));
         let session = relay.sessions.get_mut(&reader).unwrap();
         assert!(matches!(
             session.next(&relay.store, true),
@@ -1325,7 +1436,7 @@ mod tests {
         assert_eq!(relay.budget.as_ref().unwrap().load(Relaxed), 0);
         assert!(matches!(
             relay.next(writer).unwrap().unwrap().0,
-            Message::Ok(_, true, _)
+            Message::Json(json) if matches!(RelayMessage::parse(&json), Ok(RelayMessage::Ok {accepted: true, ..}))
         ));
     }
 
@@ -1334,12 +1445,15 @@ mod tests {
         let mut relay = Relay::new();
         let slow = relay.connect().unwrap();
         let writer = relay.connect().unwrap();
-        relay.handle(slow, Command::Req("s".into(), vec![Filter::default()]));
+        relay.handle(
+            slow,
+            ClientMessage::req(SubscriptionId::new("s").unwrap(), vec![Filter::default()]),
+        );
         for n in 0..MAX_REPLIES {
-            relay.handle(writer, Command::Event(event(n, 20001)));
+            relay.handle(writer, ClientMessage::Event(event(n, 20001)));
             assert!(matches!(
                 relay.next(writer).unwrap().unwrap().0,
-                Message::Ok(_, true, _)
+                Message::Json(json) if matches!(RelayMessage::parse(&json), Ok(RelayMessage::Ok {accepted: true, ..}))
             ));
         }
         assert!(relay.next(slow).is_err());

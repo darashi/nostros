@@ -1,417 +1,178 @@
-use alloc::{borrow::Cow, format, string::String, vec::Vec};
-use core::{fmt::Write, mem::size_of};
+//! nostros admission policy for messages decoded by nostrwire.
+use alloc::{format, string::String};
+use nostrwire::{ClientMessage, Event, Filter, RelayMessage, SubscriptionId, Tag, hex};
 
-use crate::crypto::{sha256, unhex, verify};
-use crate::json::{self, Parser, quote};
+use crate::json::{self, Parser};
 
-// strfry's defaults: maxReqFilterSize, maxEventSize,
-// maxNumTags and maxTagValSize. The WebSocket message limit bounds REQ size and filter values.
-const MAX_FILTERS: usize = 200;
+// strfry's maxEventSize, maxNumTags and maxTagValSize.
+// The WebSocket message limit bounds REQ size and filter values.
 const MAX_EVENT_BYTES: usize = 64 * 1024;
+const MAX_FUTURE_SECONDS: i64 = 15 * 60;
 const MAX_TAGS: usize = 2000;
 const MAX_TAG_VALUE_BYTES: usize = 1024;
 
-pub enum Command {
-    Event(Event),
-    Req(String, Vec<Filter>),
-    Close(String),
-}
-
-pub enum Rejection {
-    Event(String, &'static str),
-    Req(String, &'static str),
-    Notice(&'static str),
-}
-
-#[derive(Debug)]
-pub struct Event {
-    pub id: String,
-    pub pubkey: String,
-    pub created_at: i64,
-    pub kind: u16,
-    pub tags: Vec<Vec<String>>,
-    pub content: String,
-    pub sig: String,
-}
-
-impl Event {
-    fn read(raw: &str) -> json::Result<Self> {
-        let mut id = None;
-        let mut pubkey = None;
-        let mut created_at = None;
-        let mut kind = None;
-        let mut tags = None;
-        let mut content = None;
-        let mut sig = None;
-        Parser::new(raw).object(|key, p| match key.as_ref() {
-            "id" => set_once(&mut id, p.owned_string()?),
-            "pubkey" => set_once(&mut pubkey, p.owned_string()?),
-            "created_at" => set_once(&mut created_at, p.integer()?),
-            "kind" => set_once(&mut kind, p.integer()?),
-            "tags" => set_once(&mut tags, read_tags(p)?),
-            "content" => set_once(&mut content, p.owned_string()?),
-            "sig" => set_once(&mut sig, p.owned_string()?),
-            _ => p.raw().map(|_| ()),
-        })?;
-        Ok(Self {
-            id: id.ok_or("missing id")?,
-            pubkey: pubkey.ok_or("missing pubkey")?,
-            created_at: created_at.ok_or("missing created_at")?,
-            kind: kind.ok_or("missing kind")?,
-            tags: tags.ok_or("missing tags")?,
-            content: content.ok_or("missing content")?,
-            sig: sig.ok_or("missing sig")?,
-        })
+fn validate_tags(tags: &[Tag]) -> json::Result<()> {
+    if tags.len() > MAX_TAGS {
+        return Err("invalid: too many tags");
     }
-
-    fn verify(&self) -> json::Result<()> {
-        let id = unhex::<32>(&self.id).ok_or("invalid: malformed event id")?;
-        let author = unhex::<32>(&self.pubkey).ok_or("invalid: malformed pubkey")?;
-        let signature = unhex::<64>(&self.sig).ok_or("invalid: malformed signature")?;
-        if self.kind == 0 {
-            let mut metadata = Parser::new(&self.content);
-            if metadata.peek() != Some(b'{') || metadata.raw().and_then(|_| metadata.end()).is_err()
-            {
-                return Err("invalid: metadata must be a JSON object");
-            }
-        }
-        let mut canonical = format!("[0,\"{}\",{},{},", self.pubkey, self.created_at, self.kind);
-        write_tags(&mut canonical, &self.tags);
-        canonical.push(',');
-        quote(&mut canonical, &self.content);
-        canonical.push(']');
-        if sha256(canonical.as_bytes()) != id {
-            return Err("invalid: event id does not match its contents");
-        }
-        verify(&author, &id, &signature)
-    }
-
-    pub(crate) fn write_json(&self, out: &mut String) {
-        out.push_str("{\"id\":");
-        quote(out, &self.id);
-        out.push_str(",\"pubkey\":");
-        quote(out, &self.pubkey);
-        write!(
-            out,
-            ",\"created_at\":{},\"kind\":{},\"tags\":",
-            self.created_at, self.kind
-        )
-        .unwrap();
-        write_tags(out, &self.tags);
-        out.push_str(",\"content\":");
-        quote(out, &self.content);
-        out.push_str(",\"sig\":");
-        quote(out, &self.sig);
-        out.push('}');
-    }
-
-    pub fn d_tag(&self) -> &str {
-        self.tags
-            .iter()
-            .find(|tag| tag[0] == "d")
-            .and_then(|tag| tag.get(1))
-            .map_or("", String::as_str)
-    }
-
-    pub fn memory_bytes(&self) -> usize {
-        size_of::<Self>()
-            + self.id.capacity()
-            + self.pubkey.capacity()
-            + self.sig.capacity()
-            + self.content.capacity()
-            + self.tags.capacity() * size_of::<Vec<String>>()
-            + self.tags.iter().map(strings_bytes).sum::<usize>()
-    }
-}
-
-fn strings_bytes(values: &Vec<String>) -> usize {
-    values.capacity() * size_of::<String>() + values.iter().map(String::capacity).sum::<usize>()
-}
-
-fn write_tags(out: &mut String, tags: &[Vec<String>]) {
-    out.push('[');
-    for (i, tag) in tags.iter().enumerate() {
-        if i != 0 {
-            out.push(',');
-        }
-        out.push('[');
-        for (j, element) in tag.iter().enumerate() {
-            if j != 0 {
-                out.push(',');
-            }
-            quote(out, element);
-        }
-        out.push(']');
-    }
-    out.push(']');
-}
-
-fn read_tags(p: &mut Parser<'_>) -> json::Result<Vec<Vec<String>>> {
-    let mut tags = Vec::new();
-    p.array(|p| {
-        if tags.len() == MAX_TAGS {
-            return Err("too many tags");
-        }
-        let mut tag: Vec<String> = Vec::new();
-        p.array(|p| {
-            tag.push(p.owned_string()?);
-            Ok(())
-        })?;
-        if tag.is_empty() {
-            return Err("empty tag");
-        }
-        // As in strfry, only the value of a single-letter tag is limited.
-        if tag[0].chars().count() == 1 && tag.get(1).is_some_and(|v| v.len() > MAX_TAG_VALUE_BYTES)
-        {
-            return Err("tag value too long");
-        }
-        tags.push(tag);
-        Ok(())
-    })?;
-    Ok(tags)
-}
-
-#[derive(Debug, Default)]
-pub struct Filter {
-    pub ids: Option<Vec<String>>,
-    pub authors: Option<Vec<String>>,
-    pub kinds: Option<Vec<u16>>,
-    pub tags: Vec<(u8, Vec<String>)>,
-    pub since: Option<i64>,
-    pub until: Option<i64>,
-    pub limit: Option<usize>,
-}
-
-impl Filter {
-    pub fn matches(&self, event: &Event) -> bool {
-        self.since.is_none_or(|t| t <= event.created_at)
-            && self.until.is_none_or(|t| t >= event.created_at)
-            && self
-                .ids
-                .as_ref()
-                .is_none_or(|ids| ids.binary_search(&event.id).is_ok())
-            && self
-                .authors
-                .as_ref()
-                .is_none_or(|authors| authors.binary_search(&event.pubkey).is_ok())
-            && self
-                .kinds
-                .as_ref()
-                .is_none_or(|kinds| kinds.binary_search(&event.kind).is_ok())
-            && self.tags.iter().all(|(key, values)| {
-                event.tags.iter().any(|tag| {
-                    tag[0].as_bytes() == [*key]
-                        && tag.get(1).is_some_and(|v| values.binary_search(v).is_ok())
-                })
-            })
-    }
-
-    pub fn memory_bytes(&self) -> usize {
-        size_of::<Self>()
-            + self.ids.as_ref().map_or(0, strings_bytes)
-            + self.authors.as_ref().map_or(0, strings_bytes)
-            + self
-                .kinds
-                .as_ref()
-                .map_or(0, |v| v.capacity() * size_of::<u16>())
-            + self.tags.capacity() * size_of::<(u8, Vec<String>)>()
-            + self
-                .tags
-                .iter()
-                .map(|(_, values)| strings_bytes(values))
-                .sum::<usize>()
-    }
-}
-
-fn set_once<T>(field: &mut Option<T>, value: T) -> json::Result<()> {
-    if field.replace(value).is_some() {
-        return Err("duplicate field");
+    if tags.iter().any(|tag| {
+        tag.name().chars().count() == 1
+            && tag
+                .values()
+                .first()
+                .is_some_and(|v| v.len() > MAX_TAG_VALUE_BYTES)
+    }) {
+        return Err("invalid: tag value too long");
     }
     Ok(())
 }
 
-fn read_values<'a, T: Ord>(
-    p: &mut Parser<'a>,
-    mut element: impl FnMut(&mut Parser<'a>) -> json::Result<T>,
-) -> json::Result<Vec<T>> {
-    let mut values = Vec::new();
-    p.array(|p| {
-        values.push(element(p)?);
-        Ok(())
-    })?;
-    values.sort_unstable();
-    values.dedup();
-    Ok(values)
+fn validate_event(event: &Event, message_bytes: usize, unix_s: i64) -> Result<(), String> {
+    if message_bytes > MAX_EVENT_BYTES {
+        return Err("invalid: event exceeds 64 KiB".into());
+    }
+    validate_tags(&event.tags)?;
+    if event.kind == 0 {
+        let mut metadata = Parser::new(&event.content);
+        if metadata.peek() != Some(b'{') || metadata.raw().and_then(|_| metadata.end()).is_err() {
+            return Err("invalid: metadata must be a JSON object".into());
+        }
+    }
+    if event.created_at > unix_s.saturating_add(MAX_FUTURE_SECONDS) {
+        return Err("invalid: created_at exceeds the relay clock by more than 15 minutes".into());
+    }
+    event.verify().map_err(|error| format!("invalid: {error}"))
 }
 
-impl Filter {
-    fn read(raw: &str) -> json::Result<Self> {
-        let mut filter = Self::default();
-        Parser::new(raw).object(|key, p| match key.as_ref() {
-            "since" => set_once(&mut filter.since, p.integer()?),
-            "until" => set_once(&mut filter.until, p.integer()?),
-            "limit" => set_once(&mut filter.limit, p.integer()?),
-            "kinds" => set_once(&mut filter.kinds, read_values(p, Parser::integer)?),
-            "ids" | "authors" => {
-                let values = read_values(p, read_filter_hex)?;
-                if key == "ids" {
-                    set_once(&mut filter.ids, values)
-                } else {
-                    set_once(&mut filter.authors, values)
-                }
-            }
-            _ => {
-                let [b'#', letter] = *key.as_bytes() else {
-                    return Err("unrecognized filter field");
-                };
-                if !letter.is_ascii_alphabetic() || filter.tags.iter().any(|(k, _)| *k == letter) {
-                    return Err("invalid or duplicate tag filter");
-                }
-                let values = if matches!(letter, b'e' | b'p') {
-                    read_values(p, read_filter_hex)?
-                } else {
-                    read_values(p, Parser::owned_string)?
-                };
-                filter.tags.push((letter, values));
+fn supported_filter(filter: &Filter) -> bool {
+    filter.extra.is_empty()
+        && filter.search.is_none()
+        && filter.tags.iter().all(|(key, values)| {
+            !matches!(key.as_str(), "e" | "p")
+                || values.iter().all(|v| hex::decode::<32>(v).is_some())
+        })
+}
+
+// Decoding a timestamp maps both 0 and -0 to zero. Check its spelling only
+// when a decoded timestamp is zero.
+fn check_zero_timestamps(text: &str) -> json::Result<()> {
+    let mut index = 0;
+    Parser::new(text).array(|p| {
+        index += 1;
+        if index <= 2 {
+            return p.skip_string();
+        }
+        p.object(|key, p| {
+            let value = p.raw()?;
+            if matches!(key.as_ref(), "since" | "until") && value == "-0" {
+                Err("invalid timestamp")
+            } else {
                 Ok(())
             }
-        })?;
-        filter.tags.sort_unstable_by_key(|(key, _)| *key);
-        Ok(filter)
-    }
+        })
+    })
 }
 
-fn read_filter_hex(p: &mut Parser<'_>) -> json::Result<String> {
-    let text = p.string()?;
-    if unhex::<32>(&text).is_none() {
-        return Err("expected complete lowercase hex");
-    }
-    Ok(text.into_owned())
-}
-
-// Borrow arguments so malformed and oversized requests can still be correlated.
-// One extra filter distinguishes an oversized request without storing its tail.
-struct Envelope<'a> {
-    command: Cow<'a, str>,
-    argument: Option<&'a str>,
-    rest: Vec<&'a str>,
-}
-
-impl<'a> Envelope<'a> {
-    fn read(input: &'a str) -> json::Result<Self> {
-        let mut p = Parser::new(input);
-        let mut command = None;
-        let mut argument = None;
-        let mut rest = Vec::new();
-        p.array(|p| {
-            if command.is_none() {
-                command = Some(p.string()?);
-            } else {
-                let raw = p.raw()?;
-                if argument.is_none() {
-                    argument = Some(raw);
-                } else if rest.len() <= MAX_FILTERS {
-                    rest.push(raw);
-                }
+pub fn validate(message: &ClientMessage, text: &str, unix_s: i64) -> Result<(), RelayMessage> {
+    match message {
+        ClientMessage::Event(event) => validate_event(event, text.len(), unix_s)
+            .map_err(|reason| RelayMessage::ok(event.id, false, reason)),
+        ClientMessage::Req {
+            subscription,
+            filters,
+        } => {
+            if filters.is_empty() {
+                return Err(RelayMessage::closed(
+                    subscription.clone(),
+                    "invalid: expected at least one filter",
+                ));
+            }
+            let has_zero_timestamp = filters
+                .iter()
+                .any(|filter| filter.since == Some(0) || filter.until == Some(0));
+            if !filters.iter().all(supported_filter)
+                || (has_zero_timestamp && check_zero_timestamps(text).is_err())
+            {
+                return Err(RelayMessage::closed(
+                    subscription.clone(),
+                    "invalid: unsupported or malformed filter",
+                ));
             }
             Ok(())
-        })?;
-        p.end()?;
-        Ok(Self {
-            command: command.ok_or("empty command")?,
-            argument,
-            rest,
-        })
+        }
+        ClientMessage::Close(_) => Ok(()),
+        _ => Err(RelayMessage::notice("unsupported: unknown client command")),
     }
 }
 
-fn rejected_event(raw: Option<&str>, reason: &'static str) -> Rejection {
-    let mut id = None;
-    let valid = raw.is_some_and(|raw| {
-        Parser::new(raw)
-            .object(|key, p| {
-                if key == "id" {
-                    set_once(&mut id, p.string()?)
-                } else {
-                    p.raw().map(|_| ())
-                }
-            })
-            .is_ok()
-    });
-    Rejection::Event(
-        id.filter(|s| valid && s.len() <= 64)
-            .unwrap_or_default()
-            .into_owned(),
-        reason,
-    )
-}
-
-pub fn parse(input: &str) -> Result<Command, Rejection> {
-    let Envelope {
-        command,
-        argument,
-        rest,
-    } = Envelope::read(input)
-        .map_err(|_| Rejection::Notice("invalid: expected a JSON command array"))?;
+// The JSON decoder may return NOTICE before it identifies a malformed event
+// or filter. Recover an unambiguous ID so a refused REQ also ends its old subscription.
+pub fn invalid_reply(reply: RelayMessage, text: &str) -> RelayMessage {
+    let mut parser = Parser::new(text);
+    let Ok(command) = parser.expect("[").and_then(|()| parser.string()) else {
+        return reply;
+    };
     match command.as_ref() {
-        "EVENT" => {
-            let invalid = "invalid: expected a NIP-01 event object";
-            let Some(raw) = argument.filter(|r| rest.is_empty() && r.starts_with('{')) else {
-                return Err(rejected_event(argument, invalid));
-            };
-            if raw.len() > MAX_EVENT_BYTES {
-                return Err(rejected_event(Some(raw), "invalid: event exceeds 64 KiB"));
-            }
-            let event: Event = Event::read(raw).map_err(|_| rejected_event(Some(raw), invalid))?;
-            if let Err(reason) = event.verify() {
-                let id = if event.id.len() <= 64 {
-                    event.id
-                } else {
-                    String::new()
-                };
-                return Err(Rejection::Event(id, reason));
-            }
-            Ok(Command::Event(event))
-        }
-        "REQ" | "CLOSE" => {
-            let id = argument
-                .and_then(|r| Parser::new(r).string().ok())
-                .filter(|s| !s.is_empty() && s.chars().count() <= 64)
-                .map(Cow::into_owned);
-            let Some(id) = id else {
-                let reason = "invalid: subscription id must contain 1 to 64 characters";
-                return Err(if command == "REQ" {
-                    Rejection::Req(String::new(), reason)
-                } else {
-                    Rejection::Notice(reason)
-                });
-            };
-            if command == "CLOSE" {
-                return if rest.is_empty() {
-                    Ok(Command::Close(id))
-                } else {
-                    Err(Rejection::Notice("invalid: unexpected CLOSE arguments"))
-                };
-            }
-            if rest.is_empty() || rest.len() > MAX_FILTERS {
-                return Err(Rejection::Req(id, "invalid: expected 1 to 200 filters"));
-            }
-            let filters = rest
-                .into_iter()
-                .map(Filter::read)
-                .collect::<Result<_, _>>()
-                .map_err(|_| {
-                    Rejection::Req(id.clone(), "invalid: unsupported or malformed filter")
-                })?;
-            Ok(Command::Req(id, filters))
-        }
-        _ => Err(Rejection::Notice("unsupported: unknown client command")),
+        "REQ" | "EVENT" if matches!(reply, RelayMessage::Notice(_)) => {}
+        "REQ" | "EVENT" | "CLOSE" => return reply,
+        _ => return RelayMessage::notice("unsupported: unknown client command"),
     }
+
+    if parser.expect(",").is_err() {
+        return reply;
+    }
+    let mut argument = None;
+    if parser
+        .sequence("]", |p| {
+            argument.get_or_insert(p.raw()?);
+            Ok(())
+        })
+        .and_then(|_| parser.end())
+        .is_err()
+    {
+        return reply;
+    }
+    let Some(raw) = argument else { return reply };
+    if command == "REQ" {
+        let id = Parser::new(raw)
+            .string()
+            .ok()
+            .and_then(|s| SubscriptionId::new(s).ok());
+        return id.map_or(reply, |sub| {
+            RelayMessage::closed(sub, "invalid: unsupported or malformed filter")
+        });
+    }
+    let mut id = None;
+    if Parser::new(raw)
+        .object(|key, p| {
+            if key == "id" {
+                let value = hex::decode::<32>(&p.string()?).ok_or("invalid id")?;
+                if id.replace(value).is_some() {
+                    return Err("duplicate id");
+                }
+            } else {
+                p.raw()?;
+            }
+            Ok(())
+        })
+        .is_ok()
+        && let Some(id) = id
+    {
+        return RelayMessage::ok(id, false, "invalid: expected a NIP-01 event object");
+    }
+    reply
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse(input: &str) -> Result<ClientMessage, RelayMessage> {
+        let message = ClientMessage::parse_with_limits(input, &crate::connection::limits())
+            .map_err(|e| invalid_reply(e.reply, input))?;
+        validate(&message, input, i64::MAX)?;
+        Ok(message)
+    }
 
     #[test]
     fn only_accept_signed_event_objects_and_strip_unsigned_extensions() {
@@ -422,26 +183,29 @@ mod tests {
         let input = format!(
             r#"["EVENT",{{"id":"{id}","pubkey":"{author}","created_at":-1,"kind":0,"tags":[],"content":"{{}}","sig":"{sig}","unsigned":"outside the signed payload"}}]"#
         );
-        let Ok(Command::Event(mut checked)) = parse(&input) else {
+        let Ok(ClientMessage::Event(mut checked)) = parse(&input) else {
             panic!("Expected a valid signed kind 0 event");
         };
-        assert_eq!(checked.id, id);
-        let mut output = String::new();
-        checked.write_json(&mut output);
+        assert_eq!(hex::encode(&checked.id), id);
+        let output = checked.to_json();
         assert!(!output.contains("unsigned"));
         for malformed in [r#"{"extra":[01]}"#, r#"{"name":"\q"}"#, "{} 0", "[]"] {
             checked.content = malformed.into();
             assert_eq!(
-                checked.verify(),
-                Err("invalid: metadata must be a JSON object")
+                validate_event(&checked, input.len(), i64::MAX)
+                    .unwrap_err()
+                    .as_str(),
+                "invalid: metadata must be a JSON object"
             );
         }
 
         let positional = format!(r#"["EVENT",["{id}","{author}",-1,0,[],"{{}}","{sig}"]]"#);
-        assert!(matches!(parse(&positional), Err(Rejection::Event(_, _))));
+        assert!(matches!(parse(&positional), Err(RelayMessage::Notice(_))));
 
         let ambiguous = input.replace("\"kind\":0", "\"kind\":1,\"kind\":0");
-        assert!(matches!(parse(&ambiguous), Err(Rejection::Event(value, _)) if value == id));
+        assert!(
+            matches!(parse(&ambiguous), Err(RelayMessage::Ok { id: value, accepted: false, .. }) if hex::encode(&value) == id)
+        );
     }
 
     #[test]
@@ -452,53 +216,85 @@ mod tests {
             r##"{"#t":[],"#t":[]}"##,
             r#"{"kinds":null}"#,
             r#"{"since":-0}"#,
+            r#"{"un\u0074il":-0}"#,
             r#"{"until":1e0}"#,
             r#"{"since":9223372036854775808}"#,
             r#"{"kinds":[65536]}"#,
             r#"{"unknown":[]}"#,
+            r#"{"search":"nostros"}"#,
+            r#"{"search":""}"#,
+            r##"{"#topic":["nostros"]}"##,
+            r##"{"#p":["invalid"]}"##,
+            r#"{"kinds":[{}]}"#,
         ] {
             let message = format!(r#"["REQ","test",{filter}]"#);
-            assert!(matches!(parse(&message), Err(Rejection::Req(id,_)) if id == "test"));
+            assert!(
+                matches!(parse(&message), Err(RelayMessage::Closed {subscription, ..}) if subscription == "test")
+            );
         }
+        assert!(parse(r##"["REQ","s",{"since":0,"until":0,"#t":["-0"]}]"##).is_ok());
+        let max_filters = crate::connection::limits().max_filters;
         let filters = |n| vec!["{}"; n].join(",");
-        let message = format!(r#"["REQ","s",{}]"#, filters(MAX_FILTERS));
-        assert!(matches!(parse(&message), Ok(Command::Req(_, f)) if f.len() == MAX_FILTERS));
-        let message = format!(r#"["REQ","s",{}]"#, filters(MAX_FILTERS + 1));
-        assert!(matches!(parse(&message), Err(Rejection::Req(id, _)) if id == "s"));
+        let message = format!(r#"["REQ","s",{}]"#, filters(max_filters));
+        assert!(
+            matches!(parse(&message), Ok(ClientMessage::Req {filters, ..}) if filters.len() == max_filters)
+        );
+        let message = format!(r#"["REQ","s",{}]"#, filters(max_filters + 1));
+        assert!(
+            matches!(parse(&message), Err(RelayMessage::Closed {subscription, ..}) if subscription == "s")
+        );
     }
 
     #[test]
     fn tag_limits_follow_strfry() {
-        let tag_list = |n| format!("[{}]", vec![r#"["v"]"#; n].join(","));
-        assert!(read_tags(&mut Parser::new(&tag_list(MAX_TAGS))).is_ok());
-        assert!(read_tags(&mut Parser::new(&tag_list(MAX_TAGS + 1))).is_err());
-        assert!(read_tags(&mut Parser::new("[[]]")).is_err());
-        let tag = |name: &str, n| format!(r#"[["{name}","{}"]]"#, "v".repeat(n));
-        assert!(read_tags(&mut Parser::new(&tag("t", MAX_TAG_VALUE_BYTES))).is_ok());
-        assert!(read_tags(&mut Parser::new(&tag("t", MAX_TAG_VALUE_BYTES + 1))).is_err());
-        assert!(read_tags(&mut Parser::new(&tag("alt", MAX_TAG_VALUE_BYTES + 1))).is_ok());
+        let tags = |n| vec![nostrwire::Tag::named("v"); n];
+        assert!(validate_tags(&tags(MAX_TAGS)).is_ok());
+        assert!(validate_tags(&tags(MAX_TAGS + 1)).is_err());
+        let tag = |name, n| [nostrwire::Tag::new(name, ["v".repeat(n)])];
+        assert!(validate_tags(&tag("t", MAX_TAG_VALUE_BYTES)).is_ok());
+        assert!(validate_tags(&tag("t", MAX_TAG_VALUE_BYTES + 1)).is_err());
+        assert!(validate_tags(&tag("alt", MAX_TAG_VALUE_BYTES + 1)).is_ok());
     }
 
     #[test]
-    fn oversized_events_get_correlated_rejections() {
-        let content = "x".repeat(MAX_EVENT_BYTES);
-        let message = format!(r#"["EVENT",{{"id":"abc","content":"{content}"}}]"#);
-        assert!(matches!(parse(&message), Err(Rejection::Event(id, _)) if id == "abc"));
+    fn reports_the_verification_error_with_the_event_id() {
+        let signed = include_str!("../tests/guest/data/rust-nostr.jsonl")
+            .lines()
+            .next()
+            .unwrap();
+        let ClientMessage::Event(event) = ClientMessage::parse(signed).unwrap() else {
+            panic!("expected event")
+        };
+        let mut tampered = event.clone();
+        tampered.content.push('x');
+        let mut bad_signature = event.clone();
+        bad_signature.sig = [0; 64];
+        for (invalid, expected) in [
+            (tampered, nostrwire::VerifyError::IdMismatch),
+            (bad_signature, nostrwire::VerifyError::BadSignature),
+        ] {
+            let text = ClientMessage::Event(invalid).to_json();
+            assert_eq!(
+                parse(&text).unwrap_err(),
+                RelayMessage::ok(event.id, false, format!("invalid: {expected}"))
+            );
+        }
     }
 
     #[test]
     fn long_subscription_ids_are_rejected() {
         let id = "雪".repeat(64);
         let close = format!(r#"["CLOSE","{id}"]"#);
-        assert!(matches!(parse(&close), Ok(Command::Close(actual)) if actual == id));
+        assert!(matches!(parse(&close), Ok(ClientMessage::Close(actual)) if actual == id));
         let long = format!(r#"["REQ","{id}雪",{{}}]"#);
-        assert!(matches!(parse(&long), Err(Rejection::Req(_, _))));
+        assert!(matches!(parse(&long), Err(RelayMessage::Notice(_))));
     }
 
     #[test]
     #[ignore = "host performance benchmark"]
     fn relay_paths_benchmark() {
-        use crate::websocket::{Frames, client_frame};
+        use crate::connection::client_frame;
+        use nostrwire::relay::Connection;
         use std::hint::black_box;
         use std::time::{Duration, Instant};
 
@@ -527,7 +323,7 @@ mod tests {
             .lines()
             .next()
             .unwrap();
-        let Ok(Command::Event(mut event)) = parse(signed) else {
+        let Ok(ClientMessage::Event(mut event)) = parse(signed) else {
             panic!("expected a signed event");
         };
         measure("event/verify", || black_box(&event).verify().unwrap());
@@ -536,15 +332,11 @@ mod tests {
             ("escaped", "{\"x\":\"a\\b\"}\n".repeat(200)),
         ] {
             event.content = content;
-            let encode = || {
-                let mut json = String::new();
-                black_box(&event).write_json(&mut json);
-                json
-            };
+            let encode = || black_box(&event).to_json();
             let json = encode();
             measure(&format!("event/encode/{name}"), encode);
             measure(&format!("event/parse/{name}"), || {
-                Event::read(black_box(&json)).unwrap()
+                Event::from_json(black_box(&json)).unwrap()
             });
         }
         measure("req/parse", || {
@@ -553,12 +345,14 @@ mod tests {
                 .unwrap()
         });
         for (size, chunk_size) in [(31, 64), (65_535, 65_550), (65_535, 1024)] {
-            let wire = client_frame(0x81, &vec![b'x'; size]);
-            let mut frames = Frames::default();
+            let mut text = String::from(r#"["CLOSE","bench"]"#);
+            text.extend(core::iter::repeat_n(' ', size - text.len()));
+            let wire = client_frame(0x81, text.as_bytes());
+            let (mut frames, _) = Connection::upgraded();
             measure(&format!("ws/{size}/chunk-{chunk_size}"), || {
                 let mut message = None;
                 for mut chunk in black_box(&wire).chunks(chunk_size) {
-                    message = frames.receive(&mut chunk).unwrap();
+                    message = frames.receive(&mut chunk);
                 }
                 message.unwrap()
             });

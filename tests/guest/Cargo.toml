@@ -7,3 +7,6 @@ publish = false
 [[test]]
 name = "relay"
 path = "relay.rs"
+
+[dev-dependencies]
+secp256k1 = { version = "0.31", features = ["hashes"] }

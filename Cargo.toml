@@ -3,6 +3,9 @@ name = "nostros"
 version = "0.1.0"
 edition = "2024"
 
+[dependencies]
+nostrwire = { git = "https://github.com/darashi/nostrwire" }
+
 [lib]
 crate-type = ["staticlib"]
 doctest = false

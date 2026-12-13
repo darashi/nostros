@@ -29,7 +29,7 @@ $(O)/c:
 	mkdir -p $@
 
 $(RUST_LIB): Cargo.toml Cargo.lock $(wildcard src/*.rs src/*/*.rs)
-	cargo build --frozen --release --target $(RUST_TARGET) --target-dir $(O)/cargo
+	cargo build --locked --release --target $(RUST_TARGET) --target-dir $(O)/cargo
 
 .PHONY: clean
 clean:

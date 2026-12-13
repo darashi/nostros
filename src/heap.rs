@@ -213,11 +213,10 @@ pub(crate) static NETWORK: Heap = Heap::new();
 
 /// Leave working space for parsing a maximum-size message, serializing its replies,
 /// and releasing sessions. A contiguous block also accounts for heap fragmentation.
-/// A 256 KiB REQ of one-letter tag values parses into 64 Ki strings, about 5 MiB with
-/// their vector's growth.
+/// A 256 KiB event with single-element tags uses about 9 MiB in buddy blocks.
 #[cfg(not(test))]
 pub(crate) fn under_pressure() -> bool {
-    !RELAY.has_free_block(8 * 1024 * 1024)
+    !RELAY.has_free_block(16 * 1024 * 1024)
 }
 
 /// Bytes in allocated blocks of the relay heap.

@@ -217,8 +217,8 @@ impl<T: Transport> Net<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{Command, Event};
     use alloc::{format, string::String};
+    use nostrwire::{ClientMessage, Event};
     const UPGRADE: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
 
     /// Stores `count` unsigned events of `size` content bytes. The relay trusts its caller, so
@@ -228,14 +228,18 @@ mod tests {
         for n in 0..count {
             relay.handle(
                 id,
-                Command::Event(Event {
-                    id: format!("{n:064x}"),
-                    pubkey: format!("{:064x}", 1),
+                ClientMessage::Event(Event {
+                    id: {
+                        let mut id = [0; 32];
+                        id[..8].copy_from_slice(&(n as u64).to_be_bytes());
+                        id
+                    },
+                    pubkey: [1; 32],
                     created_at: 1_699_000_000 + n as i64,
                     kind: 1,
                     tags: Vec::new(),
                     content: "x".repeat(size),
-                    sig: format!("{:0128x}", 0),
+                    sig: [0; 64],
                 }),
             );
         }
@@ -243,7 +247,7 @@ mod tests {
     }
 
     fn client_frame(opcode: u8, data: &[u8]) -> Vec<u8> {
-        crate::websocket::client_frame(0x80 | opcode, data)
+        crate::connection::client_frame(0x80 | opcode, data)
     }
 
     fn text(command: &str) -> Vec<u8> {
