@@ -24,6 +24,19 @@ impl Write for Console {
     }
 }
 
+fn print_banner() {
+    for line in [
+        r"    _   ______  _______________  ____  _____",
+        r"   / | / / __ \/ ___/_  __/ __ \/ __ \/ ___/",
+        r"  /  |/ / / / /\__ \ / / / /_/ / / / /\__ \",
+        r" / /|  / /_/ /___/ // / / _, _/ /_/ /___/ /",
+        r"/_/ |_/\____//____//_/ /_/ |_|\____//____/",
+        "",
+    ] {
+        let _ = writeln!(Console, "{line}\r");
+    }
+}
+
 /// Powers QEMU off through its fixed ACPI PM1a control port, or halts elsewhere.
 pub(crate) fn crash() -> ! {
     cpu::outw(0x604, 0x2000);
@@ -244,6 +257,7 @@ extern "C" fn kernel_main(multiboot: u32) -> ! {
     // SAFETY: The boot stub passes the address that the loader left in EBX.
     let (len, mut free) =
         unsafe { read_multiboot(multiboot as usize as *const MultibootInfo, &mut cmdline) };
+    print_banner();
 
     // The relay heap is 96 MiB with 128 MiB of RAM and 192 MiB with 256 MiB.
     let (relay_size, network_size) = heap::split(&free.lengths()[..free.count], MIN_NETWORK_HEAP)
