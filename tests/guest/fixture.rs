@@ -1,7 +1,5 @@
-use secp256k1::{
-    Keypair, Secp256k1,
-    hashes::{Hash, sha256},
-};
+use bitcoin_hashes::sha256;
+use secp256k1::Keypair;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
@@ -110,14 +108,12 @@ pub fn event(name: &str) -> Event {
 
 /// Signs a fixture with a deterministic test key, independently of the relay.
 pub fn signed(kind: u16, created_at: i64, content: &str) -> Event {
-    static SECP: LazyLock<Secp256k1<secp256k1::All>> = LazyLock::new(Secp256k1::new);
-    static KEY: LazyLock<Keypair> =
-        LazyLock::new(|| Keypair::from_seckey_byte_array(&SECP, [1; 32]).unwrap());
+    static KEY: LazyLock<Keypair> = LazyLock::new(|| Keypair::from_secret_bytes([1; 32]).unwrap());
     let (pubkey, _) = KEY.x_only_public_key();
     let content = quoted(content);
     let canonical = format!("[0,\"{pubkey}\",{created_at},{kind},[],{content}]");
-    let id = sha256::Hash::hash(canonical.as_bytes());
-    let sig = SECP.sign_schnorr_no_aux_rand(id.as_ref(), &KEY);
+    let id = sha256::hash(canonical.as_bytes());
+    let sig = KEY.sign_schnorr_no_aux_rand(id.as_ref());
     Event::parse(&format!(
         r#"{{"id":"{id}","pubkey":"{pubkey}","created_at":{created_at},"kind":{kind},"tags":[],"content":{content},"sig":"{sig}"}}"#
     ))

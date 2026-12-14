@@ -9,4 +9,5 @@ name = "relay"
 path = "relay.rs"
 
 [dev-dependencies]
-secp256k1 = { version = "0.31", features = ["hashes"] }
+bitcoin_hashes = { version = "1", features = ["hex"] }
+secp256k1 = "0.33"
