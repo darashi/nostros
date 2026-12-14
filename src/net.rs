@@ -109,7 +109,11 @@ struct Bytes(usize);
 impl fmt::Display for Bytes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         const MIB: u64 = 1024 * 1024;
-        let (unit, name) = if self.0 as u64 >= MIB { (MIB, "MiB") } else { (1024, "KiB") };
+        let (unit, name) = if self.0 as u64 >= MIB {
+            (MIB, "MiB")
+        } else {
+            (1024, "KiB")
+        };
         let tenths = self.0 as u64 * 10 / unit;
         write!(f, "{}.{} {name}", tenths / 10, tenths % 10)
     }
@@ -437,7 +441,12 @@ mod tests {
             net.clients[0].peer.input.len(),
             2 * MESSAGES_PER_PASS * pong.len()
         );
-        assert!(net.clients[1].peer.output.ends_with(b"Please use a Nostr client to connect.\n"));
+        assert!(
+            net.clients[1]
+                .peer
+                .output
+                .ends_with(b"Please use a Nostr client to connect.\n")
+        );
     }
 
     #[test]

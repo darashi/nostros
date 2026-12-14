@@ -293,7 +293,10 @@ unsafe extern "C" fn free(memory: *mut u8) {
 /// takes the largest size that leaves an eighth of all free memory outside it and room for a
 /// network heap of at least `min_network` bytes. Memory outside those two ranges stays unused.
 pub(crate) fn split(lengths: &[usize], min_network: usize) -> Option<(usize, usize)> {
-    let (index, &longest) = lengths.iter().enumerate().max_by_key(|&(_, length)| length)?;
+    let (index, &longest) = lengths
+        .iter()
+        .enumerate()
+        .max_by_key(|&(_, length)| length)?;
     let (before, after) = (&lengths[..index], &lengths[index + 1..]);
     let others = before.iter().chain(after).copied().max().unwrap_or(0);
     let total: usize = lengths.iter().sum();

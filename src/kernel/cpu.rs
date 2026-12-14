@@ -300,7 +300,9 @@ pub(super) fn clock_init() -> &'static str {
     } else {
         // Choose the shift that keeps the multiplier, 2^32 ns per (cycle << shift), below 2^32.
         let hz = tsc_hz().max(1);
-        let shift = (0..63).find(|&shift| u128::from(hz) << shift > 1_000_000_000).unwrap();
+        let shift = (0..63)
+            .find(|&shift| u128::from(hz) << shift > 1_000_000_000)
+            .unwrap();
         let mul = (1_000_000_000u128 << 32) / (u128::from(hz) << shift);
         TSC_MUL.store(mul as u32, Ordering::Relaxed);
         TSC_SHIFT.store(shift, Ordering::Relaxed);

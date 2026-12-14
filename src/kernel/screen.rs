@@ -89,7 +89,11 @@ impl Screen {
                     self.column = 0;
                     self.line_feed();
                 }
-                let byte = if (b' '..=b'~').contains(&byte) { byte } else { b'?' };
+                let byte = if (b' '..=b'~').contains(&byte) {
+                    byte
+                } else {
+                    b'?'
+                };
                 // SAFETY: The cell lies within the text buffer of columns * rows cells.
                 unsafe {
                     let at = self.cells.add(self.row * self.columns + self.column);
