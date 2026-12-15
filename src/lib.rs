@@ -5,7 +5,6 @@ extern crate alloc;
 mod connection;
 mod heap;
 mod ipv6;
-mod json;
 #[cfg(not(test))]
 mod kernel;
 mod net;

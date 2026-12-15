@@ -27,7 +27,7 @@ Use `PORT=8081 nix run` to change the host port or `NET=passt nix run` to also a
 
 ## Relay features and limits
 
-nostros supports [NIP-01](https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/01.md) over WebSocket. Clients can publish events (`EVENT`), query history and subscribe to live events (`REQ`), and end subscriptions (`CLOSE`). The relay uses [nostrwire](https://github.com/darashi/nostrwire) to verify event IDs and signatures.
+nostros supports [NIP-01](https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/01.md) over WebSocket. Clients can publish events (`EVENT`), query history and subscribe to live events (`REQ`), and end subscriptions (`CLOSE`). [nostrwire](https://github.com/darashi/nostrwire) handles the HTTP upgrade, WebSocket frames and Nostr messages, including event ID and signature verification.
 
 | Resource | Limit |
 | --- | --- |

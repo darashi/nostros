@@ -1,9 +1,6 @@
-extern crate alloc;
-
 mod events;
 mod fixture;
 mod ipv6;
-#[path = "../../src/json.rs"]
 mod json;
 mod live;
 mod pool;
@@ -79,7 +76,7 @@ impl Guest {
                 if let Some(status) = guest.process.try_wait().unwrap() {
                     panic!("QEMU exited during startup: {status}");
                 }
-                if matches!(wire::request(addr, "GET", "/", &[]), Ok((200, body)) if body == b"Please use a Nostr client to connect.\n")
+                if matches!(wire::request(addr, "GET", "/", &[]), Ok((200, body)) if body == wire::HTTP_BODY.as_bytes())
                 {
                     break;
                 }

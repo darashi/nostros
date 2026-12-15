@@ -1,6 +1,6 @@
-use alloc::{borrow::Cow, string::String, vec::Vec};
-#[cfg(test)]
-use core::fmt::Write;
+//! JSON helpers for the guest test client, independent of the relay decoder.
+use std::borrow::Cow;
+use std::fmt::Write;
 
 pub(crate) type Result<T> = core::result::Result<T, &'static str>;
 
@@ -10,7 +10,6 @@ fn plain_end(text: &str) -> Option<usize> {
         .position(|b| b < 0x20 || matches!(b, b'"' | b'\\'))
 }
 
-#[cfg(test)]
 pub(crate) fn quote(out: &mut String, text: &str) {
     out.push('"');
     let (plain, rest) = text.split_at(plain_end(text).unwrap_or(text.len()));
@@ -40,7 +39,7 @@ impl<'a> Parser<'a> {
         Self { rest: input }
     }
 
-    pub(crate) fn peek(&mut self) -> Option<u8> {
+    fn peek(&mut self) -> Option<u8> {
         self.rest = self.rest.trim_start_matches([' ', '\n', '\r', '\t']);
         self.rest.as_bytes().first().copied()
     }
@@ -61,7 +60,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    pub(crate) fn expect(&mut self, token: &str) -> Result<()> {
+    fn expect(&mut self, token: &str) -> Result<()> {
         self.peek();
         if !self.take(token) {
             return Err("unexpected JSON token");
@@ -123,7 +122,7 @@ impl<'a> Parser<'a> {
             .ok_or("unescaped control character")
     }
 
-    pub(crate) fn skip_string(&mut self) -> Result<()> {
+    fn skip_string(&mut self) -> Result<()> {
         self.expect("\"")?;
         self.plain()?;
         while self.take("\\") {
@@ -162,7 +161,7 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    pub(crate) fn number(&mut self) -> Result<&'a str> {
+    fn number(&mut self) -> Result<&'a str> {
         self.peek();
         let start = self.rest;
         self.take("-");
@@ -181,11 +180,7 @@ impl<'a> Parser<'a> {
         Ok(&start[..start.len() - self.rest.len()])
     }
 
-    pub(crate) fn sequence(
-        &mut self,
-        end: &str,
-        mut item: impl FnMut(&mut Self) -> Result<()>,
-    ) -> Result<()> {
+    fn sequence(&mut self, end: &str, mut item: impl FnMut(&mut Self) -> Result<()>) -> Result<()> {
         self.peek();
         if self.take(end) {
             return Ok(());
@@ -217,8 +212,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    // Only nesting consumes scratch space. Iterating avoids using a guest stack
-    // frame for each level in arbitrary metadata or unsigned extension fields.
+    // Iterating keeps deeply nested fixture data off the call stack.
     pub(crate) fn raw(&mut self) -> Result<&'a str> {
         self.peek();
         let start = self.rest;

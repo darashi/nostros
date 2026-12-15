@@ -19,6 +19,14 @@ fn event_validation() {
         invalid.set(field, value);
         publish(&mut ws, &invalid, Some(false));
     }
+    // A duplicate field invalidates the event but leaves the ID unambiguous.
+    let duplicate = signed.encode().replacen('{', r#"{"kind":1,"#, 1);
+    send(&mut ws, &format!(r#"["EVENT",{duplicate}]"#));
+    let Reply::Ok(id, false, reason) = receive(&mut ws) else {
+        panic!("expected a negative OK");
+    };
+    assert_eq!(quoted(&id), signed.field("id"));
+    assert_reason(&reason);
 
     let filter = signed.id_filter();
     assert!(subscribe(&mut ws, "history", &[&filter]).is_empty());
@@ -199,6 +207,33 @@ fn invalid_requests() {
         }
     }
     assert!(subscribe(&mut ws, "valid", &[r#"{"limit":0}"#]).is_empty());
+}
+
+#[test]
+fn only_a_rejected_req_ends_the_previous_subscription() {
+    let guest = Guest::boot();
+    let mut ws = connect(&guest);
+    assert!(subscribe(&mut ws, "s", &[r#"{"limit":0,"since":-0}"#]).is_empty());
+
+    send(&mut ws, r#"["C\u004fUNT","s",{"limit":1,"limit":2}]"#);
+    assert!(matches!(receive(&mut ws), Reply::Notice(_)));
+    let first = event("live");
+    publish(&mut ws, &first, Some(true));
+    assert_eq!(receive(&mut ws), Reply::Event("s".into(), first));
+
+    // At nostrwire's 32-level limit, the duplicate key must still end "s".
+    let extra = format!("{}1{}", "[".repeat(31), "]".repeat(31));
+    let replacement = format!(r#"["R\u0045Q","s",{{"limit":1,"lim\u0069t":2,"x":{extra}}}]"#);
+    send(&mut ws, &replacement);
+    let reply = receive(&mut ws);
+    let Reply::Closed(sub, reason) = reply else {
+        panic!("expected CLOSED, got {reply:?}");
+    };
+    assert_eq!(sub, "s");
+    assert_reason(&reason);
+    publish(&mut ws, &event("after replacement"), Some(true));
+    // A stale live delivery would arrive before this EOSE.
+    assert!(subscribe(&mut ws, "barrier", &[r#"{"limit":0}"#]).is_empty());
 }
 
 #[test]

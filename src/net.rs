@@ -433,7 +433,7 @@ mod tests {
         net.service(0, NOW);
         let pong = client_frame(10, b"");
         net.clients[0].peer.input = pong.repeat(3 * MESSAGES_PER_PASS);
-        let mut other = Buffer::new(b"GET / HTTP/1.1\r\n\r\n");
+        let mut other = Buffer::new(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
         other.allow_close = false;
         net.accept(other, 0);
         assert_eq!(net.service(1, NOW), Some(1));
@@ -441,12 +441,7 @@ mod tests {
             net.clients[0].peer.input.len(),
             2 * MESSAGES_PER_PASS * pong.len()
         );
-        assert!(
-            net.clients[1]
-                .peer
-                .output
-                .ends_with(b"Please use a Nostr client to connect.\n")
-        );
+        assert!(net.clients[1].peer.output.starts_with(b"HTTP/1.1 200 "));
     }
 
     #[test]

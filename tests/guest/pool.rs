@@ -15,7 +15,7 @@ fn back_to_back_requests() {
     for n in 0..200 {
         assert_eq!(
             request(guest.addr, "GET", "/", &[]).unwrap(),
-            (200, b"Please use a Nostr client to connect.\n".to_vec()),
+            (200, crate::wire::HTTP_BODY.as_bytes().to_vec()),
             "request {n}"
         );
     }

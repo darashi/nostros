@@ -1,4 +1,3 @@
-use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -368,44 +367,50 @@ impl Store {
     }
 }
 
-pub struct Reply(Message);
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeliveryError {
     QueueFull,
     Overloaded,
 }
 
-enum Message {
+// Pending events pin their storage charge until they leave the queue.
+enum Reply {
     Event(SubscriptionId, Arc<Stored>),
-    Eose(SubscriptionId),
-    Json(String),
+    Message(RelayMessage),
 }
 
 impl Reply {
-    pub fn to_json(&self) -> Cow<'_, str> {
-        match &self.0 {
-            Message::Event(sub, row) => RelayMessage::event(sub.clone(), row.event.clone())
-                .to_json()
-                .into(),
-            Message::Eose(sub) => RelayMessage::eose(sub.clone()).to_json().into(),
-            Message::Json(json) => json.as_str().into(),
+    fn into_message(self) -> RelayMessage {
+        match self {
+            Self::Event(sub, row) => RelayMessage::event(sub, row.event.clone()),
+            Self::Message(message) => message,
         }
     }
 
     fn bytes(&self) -> usize {
         size_of::<Self>()
-            + match &self.0 {
-                Message::Event(sub, row) => sub.len() + row.payload_bytes,
-                Message::Eose(sub) => sub.len(),
-                Message::Json(json) => json.capacity(),
+            + match self {
+                Self::Event(sub, row) => sub.len() + row.payload_bytes,
+                Self::Message(RelayMessage::Eose { subscription, .. }) => subscription.len(),
+                Self::Message(RelayMessage::Closed {
+                    subscription,
+                    message,
+                    ..
+                }) => subscription.len() + message.capacity(),
+                Self::Message(RelayMessage::Ok { message, .. } | RelayMessage::Notice(message)) => {
+                    message.capacity()
+                }
+                Self::Message(_) => unreachable!("unexpected relay response"),
             }
     }
 
     fn belongs_to_subscription(&self, id: &str) -> bool {
-        match &self.0 {
-            Message::Event(sub, _) | Message::Eose(sub) => sub == id,
-            Message::Json(_) => false,
+        match self {
+            Self::Event(sub, _)
+            | Self::Message(RelayMessage::Eose {
+                subscription: sub, ..
+            }) => sub == id,
+            Self::Message(_) => false,
         }
     }
 }
@@ -476,11 +481,10 @@ impl Session {
         });
     }
 
-    fn enqueue(&mut self, message: Message) {
+    fn enqueue(&mut self, reply: Reply) {
         if self.failure.is_some() {
             return;
         }
-        let reply = Reply(message);
         if self.queue.len() >= MAX_REPLIES || self.queued_bytes + reply.bytes() > MAX_REPLY_BYTES {
             // A silent gap would invalidate every live subscription on this connection.
             self.fail(DeliveryError::QueueFull);
@@ -507,7 +511,7 @@ impl Session {
         &mut self,
         store: &Store,
         under_pressure: bool,
-    ) -> Result<Option<Reply>, DeliveryError> {
+    ) -> Result<Option<RelayMessage>, DeliveryError> {
         if let Some(error) = self.failure {
             return Err(error);
         }
@@ -530,7 +534,7 @@ impl Session {
         if let Some(reply) = &next {
             self.queued_bytes -= reply.bytes();
         }
-        Ok(next)
+        Ok(next.map(Reply::into_message))
     }
 
     // Queues history pages round-robin across replaying subscriptions, each
@@ -582,7 +586,7 @@ impl Session {
         let mut done = page.len() < size;
         let mut spent = 0;
         for row in page {
-            let reply = Reply(Message::Event(sub.clone(), row.clone()));
+            let reply = Reply::Event(sub.clone(), row.clone());
             spent += reply.bytes();
             if spent > bytes && spent > reply.bytes()
                 || self.queued_bytes + reply.bytes() > REPLAY_BYTES
@@ -594,7 +598,7 @@ impl Session {
             self.queued_bytes += reply.bytes();
             self.queue.push_back(reply);
         }
-        let eose = Reply(Message::Eose(sub.clone()));
+        let eose = Reply::Message(RelayMessage::eose(sub.clone()));
         if (done || replay.remaining.iter().all(|&n| n == 0))
             && self.queue.len() < REPLAY_REPLIES
             && self.queued_bytes + eose.bytes() <= REPLAY_BYTES
@@ -668,7 +672,7 @@ impl Relay {
         }
     }
 
-    pub fn next(&mut self, id: usize) -> Result<Option<Reply>, DeliveryError> {
+    pub fn next(&mut self, id: usize) -> Result<Option<RelayMessage>, DeliveryError> {
         let session = self.sessions.get_mut(&id).ok_or(DeliveryError::QueueFull)?;
         session.next(&self.store, crate::heap::under_pressure())
     }
@@ -687,7 +691,7 @@ impl Relay {
                 ..
             }
         ));
-        session.enqueue(Message::Json(error.to_json()));
+        session.enqueue(Reply::Message(error));
     }
 
     pub fn handle(&mut self, id: usize, command: ClientMessage) {
@@ -710,10 +714,10 @@ impl Relay {
                 if session.subscriptions.len() >= MAX_SUBSCRIPTIONS
                     || session.filter_bytes + bytes > MAX_FILTER_BYTES
                 {
-                    session.enqueue(Message::Json(
-                        RelayMessage::closed(sub, "restricted: subscription capacity reached")
-                            .to_json(),
-                    ));
+                    session.enqueue(Reply::Message(RelayMessage::closed(
+                        sub,
+                        "restricted: subscription capacity reached",
+                    )));
                     return;
                 }
                 let replay = Replay {
@@ -748,9 +752,10 @@ impl Relay {
                     Err(reason) => (false, *reason),
                 };
                 self.rejected += u64::from(!accepted);
-                self.sessions.get_mut(&id).unwrap().enqueue(Message::Json(
-                    RelayMessage::ok(event_id, accepted, reason).to_json(),
-                ));
+                self.sessions
+                    .get_mut(&id)
+                    .unwrap()
+                    .enqueue(Reply::Message(RelayMessage::ok(event_id, accepted, reason)));
                 if let Ok(Some(row)) = outcome {
                     for session in self.sessions.values_mut().filter(|s| s.failure.is_none()) {
                         let matching: Vec<_> = session
@@ -760,14 +765,12 @@ impl Relay {
                             .map(|(sub, _)| sub.clone())
                             .collect();
                         for sub in matching {
-                            session.enqueue(Message::Event(sub, row.clone()));
+                            session.enqueue(Reply::Event(sub, row.clone()));
                         }
                     }
                 }
             }
-            _ => session.enqueue(Message::Json(
-                RelayMessage::notice("unsupported: unknown client command").to_json(),
-            )),
+            _ => session.enqueue(Reply::Message(crate::protocol::unsupported_command())),
         }
     }
 
@@ -945,9 +948,12 @@ mod tests {
     fn drain(relay: &mut Relay, id: usize) -> Vec<(String, Option<i64>)> {
         let mut replies = Vec::new();
         while let Some(reply) = relay.next(id).unwrap() {
-            replies.push(match reply.0 {
-                Message::Event(sub, row) => (String::from(&*sub), Some(row.event.created_at)),
-                Message::Eose(sub) => (String::from(&*sub), None),
+            replies.push(match reply {
+                RelayMessage::Event {
+                    subscription,
+                    event,
+                } => (String::from(&*subscription), Some(event.created_at)),
+                RelayMessage::Eose { subscription, .. } => (String::from(&*subscription), None),
                 _ => panic!("unexpected {}", reply.to_json()),
             });
         }
@@ -1416,8 +1422,8 @@ mod tests {
             ),
         );
         assert!(matches!(
-            relay.next(reader).unwrap().unwrap().0,
-            Message::Eose(_)
+            relay.next(reader).unwrap().unwrap(),
+            RelayMessage::Eose { .. }
         ));
         let session = relay.sessions.get_mut(&reader).unwrap();
         assert!(session.queue.capacity() > 0);
@@ -1435,8 +1441,8 @@ mod tests {
         assert!(session.subscriptions.is_empty() && session.queue.is_empty());
         assert_eq!(relay.budget.as_ref().unwrap().load(Relaxed), 0);
         assert!(matches!(
-            relay.next(writer).unwrap().unwrap().0,
-            Message::Json(json) if matches!(RelayMessage::parse(&json), Ok(RelayMessage::Ok {accepted: true, ..}))
+            relay.next(writer).unwrap().unwrap(),
+            RelayMessage::Ok { accepted: true, .. }
         ));
     }
 
@@ -1452,8 +1458,8 @@ mod tests {
         for n in 0..MAX_REPLIES {
             relay.handle(writer, ClientMessage::Event(event(n, 20001)));
             assert!(matches!(
-                relay.next(writer).unwrap().unwrap().0,
-                Message::Json(json) if matches!(RelayMessage::parse(&json), Ok(RelayMessage::Ok {accepted: true, ..}))
+                relay.next(writer).unwrap().unwrap(),
+                RelayMessage::Ok { accepted: true, .. }
             ));
         }
         assert!(relay.next(slow).is_err());

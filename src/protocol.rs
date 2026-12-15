@@ -1,8 +1,6 @@
 //! nostros admission policy for messages decoded by nostrwire.
 use alloc::{format, string::String};
-use nostrwire::{ClientMessage, Event, Filter, RelayMessage, SubscriptionId, Tag, hex};
-
-use crate::json::{self, Parser};
+use nostrwire::{ClientMessage, Event, Filter, RawJson, RelayMessage, Tag, hex};
 
 // strfry's maxEventSize, maxNumTags and maxTagValSize.
 // The WebSocket message limit bounds REQ size and filter values.
@@ -11,7 +9,7 @@ const MAX_FUTURE_SECONDS: i64 = 15 * 60;
 const MAX_TAGS: usize = 2000;
 const MAX_TAG_VALUE_BYTES: usize = 1024;
 
-fn validate_tags(tags: &[Tag]) -> json::Result<()> {
+fn validate_tags(tags: &[Tag]) -> Result<(), &'static str> {
     if tags.len() > MAX_TAGS {
         return Err("invalid: too many tags");
     }
@@ -32,11 +30,10 @@ fn validate_event(event: &Event, message_bytes: usize, unix_s: i64) -> Result<()
         return Err("invalid: event exceeds 64 KiB".into());
     }
     validate_tags(&event.tags)?;
-    if event.kind == 0 {
-        let mut metadata = Parser::new(&event.content);
-        if metadata.peek() != Some(b'{') || metadata.raw().and_then(|_| metadata.end()).is_err() {
-            return Err("invalid: metadata must be a JSON object".into());
-        }
+    if event.kind == 0
+        && !RawJson::new(&event.content).is_ok_and(|value| value.as_str().starts_with('{'))
+    {
+        return Err("invalid: metadata must be a JSON object".into());
     }
     if event.created_at > unix_s.saturating_add(MAX_FUTURE_SECONDS) {
         return Err("invalid: created_at exceeds the relay clock by more than 15 minutes".into());
@@ -53,29 +50,17 @@ fn supported_filter(filter: &Filter) -> bool {
         })
 }
 
-// Decoding a timestamp maps both 0 and -0 to zero. Check its spelling only
-// when a decoded timestamp is zero.
-fn check_zero_timestamps(text: &str) -> json::Result<()> {
-    let mut index = 0;
-    Parser::new(text).array(|p| {
-        index += 1;
-        if index <= 2 {
-            return p.skip_string();
-        }
-        p.object(|key, p| {
-            let value = p.raw()?;
-            if matches!(key.as_ref(), "since" | "until") && value == "-0" {
-                Err("invalid timestamp")
-            } else {
-                Ok(())
-            }
-        })
-    })
+pub fn unsupported_command() -> RelayMessage {
+    RelayMessage::notice("unsupported: unknown client command")
 }
 
-pub fn validate(message: &ClientMessage, text: &str, unix_s: i64) -> Result<(), RelayMessage> {
+pub fn validate(
+    message: &ClientMessage,
+    message_bytes: usize,
+    unix_s: i64,
+) -> Result<(), RelayMessage> {
     match message {
-        ClientMessage::Event(event) => validate_event(event, text.len(), unix_s)
+        ClientMessage::Event(event) => validate_event(event, message_bytes, unix_s)
             .map_err(|reason| RelayMessage::ok(event.id, false, reason)),
         ClientMessage::Req {
             subscription,
@@ -87,12 +72,7 @@ pub fn validate(message: &ClientMessage, text: &str, unix_s: i64) -> Result<(), 
                     "invalid: expected at least one filter",
                 ));
             }
-            let has_zero_timestamp = filters
-                .iter()
-                .any(|filter| filter.since == Some(0) || filter.until == Some(0));
-            if !filters.iter().all(supported_filter)
-                || (has_zero_timestamp && check_zero_timestamps(text).is_err())
-            {
+            if !filters.iter().all(supported_filter) {
                 return Err(RelayMessage::closed(
                     subscription.clone(),
                     "invalid: unsupported or malformed filter",
@@ -100,67 +80,8 @@ pub fn validate(message: &ClientMessage, text: &str, unix_s: i64) -> Result<(), 
             }
             Ok(())
         }
-        ClientMessage::Close(_) => Ok(()),
-        _ => Err(RelayMessage::notice("unsupported: unknown client command")),
+        _ => Ok(()),
     }
-}
-
-// The JSON decoder may return NOTICE before it identifies a malformed event
-// or filter. Recover an unambiguous ID so a refused REQ also ends its old subscription.
-pub fn invalid_reply(reply: RelayMessage, text: &str) -> RelayMessage {
-    let mut parser = Parser::new(text);
-    let Ok(command) = parser.expect("[").and_then(|()| parser.string()) else {
-        return reply;
-    };
-    match command.as_ref() {
-        "REQ" | "EVENT" if matches!(reply, RelayMessage::Notice(_)) => {}
-        "REQ" | "EVENT" | "CLOSE" => return reply,
-        _ => return RelayMessage::notice("unsupported: unknown client command"),
-    }
-
-    if parser.expect(",").is_err() {
-        return reply;
-    }
-    let mut argument = None;
-    if parser
-        .sequence("]", |p| {
-            argument.get_or_insert(p.raw()?);
-            Ok(())
-        })
-        .and_then(|_| parser.end())
-        .is_err()
-    {
-        return reply;
-    }
-    let Some(raw) = argument else { return reply };
-    if command == "REQ" {
-        let id = Parser::new(raw)
-            .string()
-            .ok()
-            .and_then(|s| SubscriptionId::new(s).ok());
-        return id.map_or(reply, |sub| {
-            RelayMessage::closed(sub, "invalid: unsupported or malformed filter")
-        });
-    }
-    let mut id = None;
-    if Parser::new(raw)
-        .object(|key, p| {
-            if key == "id" {
-                let value = hex::decode::<32>(&p.string()?).ok_or("invalid id")?;
-                if id.replace(value).is_some() {
-                    return Err("duplicate id");
-                }
-            } else {
-                p.raw()?;
-            }
-            Ok(())
-        })
-        .is_ok()
-        && let Some(id) = id
-    {
-        return RelayMessage::ok(id, false, "invalid: expected a NIP-01 event object");
-    }
-    reply
 }
 
 #[cfg(test)]
@@ -169,8 +90,8 @@ mod tests {
 
     fn parse(input: &str) -> Result<ClientMessage, RelayMessage> {
         let message = ClientMessage::parse_with_limits(input, &crate::connection::limits())
-            .map_err(|e| invalid_reply(e.reply, input))?;
-        validate(&message, input, i64::MAX)?;
+            .map_err(|e| e.reply)?;
+        validate(&message, input.len(), i64::MAX)?;
         Ok(message)
     }
 
@@ -209,14 +130,23 @@ mod tests {
     }
 
     #[test]
+    fn signed_zero_timestamps_decode_to_zero() {
+        let Ok(ClientMessage::Req { filters, .. }) =
+            parse(r#"["REQ","s",{"since":-0,"un\u0074il":-0}]"#)
+        else {
+            panic!("expected a subscription");
+        };
+        assert_eq!(filters[0].since, Some(0));
+        assert_eq!(filters[0].until, Some(0));
+    }
+
+    #[test]
     fn filters_reject_duplicate_unknown_and_oversized_conditions() {
         for filter in [
             r#"{"since":1,"since":2}"#,
             r#"{"since":1,"s\u0069nce":2}"#,
             r##"{"#t":[],"#t":[]}"##,
             r#"{"kinds":null}"#,
-            r#"{"since":-0}"#,
-            r#"{"un\u0074il":-0}"#,
             r#"{"until":1e0}"#,
             r#"{"since":9223372036854775808}"#,
             r#"{"kinds":[65536]}"#,

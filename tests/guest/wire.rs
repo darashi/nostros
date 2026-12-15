@@ -11,6 +11,8 @@ use std::time::Duration;
 use crate::Guest;
 use crate::fixture::{Event, array, quoted, string};
 
+pub const HTTP_BODY: &str = "Please use a Nostr client to connect.";
+
 #[derive(Debug)]
 pub struct Ws {
     socket: BufReader<TcpStream>,
@@ -352,7 +354,7 @@ fn listener_accepts_overlapping_http_requests() {
         .take(128)
         .map(|addr| {
             let mut client = tcp(addr, Duration::from_secs(10)).unwrap();
-            client.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+            write!(client, "GET / HTTP/1.1\r\nHost: {addr}\r\n").unwrap();
             client
         })
         .collect();
@@ -365,7 +367,7 @@ fn listener_accepts_overlapping_http_requests() {
         assert_eq!(response_head(&mut response).unwrap().0, 200);
         let mut body = String::new();
         response.read_to_string(&mut body).unwrap();
-        assert_eq!(body, "Please use a Nostr client to connect.\n");
+        assert_eq!(body, HTTP_BODY);
     }
 }
 
@@ -375,7 +377,7 @@ fn transport() {
     let mut ws = connect(&guest);
     assert_eq!(
         request(guest.addr, "GET", "/", &[]).unwrap(),
-        (200, b"Please use a Nostr client to connect.\n".to_vec())
+        (200, HTTP_BODY.as_bytes().to_vec())
     );
     assert_eq!(
         request(guest.addr, "HEAD", "/", &[]).unwrap(),
