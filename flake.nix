@@ -118,7 +118,7 @@
         touch "$out"
       '';
     in {
-      # nix build --impure --expr '(builtins.getFlake (toString ./.)).lib.isoWith "nostros.ipv6=..."'
+      # See README.md for a static IPv6 example using isoWith.
       lib = { inherit isoWith; };
       packages.${system} = {
         default = kernel;
