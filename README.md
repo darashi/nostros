@@ -102,3 +102,7 @@ A VPS that starts custom images from an ISO can run it directly if the virtual m
 - for IPv6, router advertisements of a /64 prefix with the autonomous flag, or an address and gateway built into the ISO with `nostros.ipv6=`.
 
 Keep the ISO attached across reboots. The relay listens on port 80 of each address and prints them on the serial console and the screen, so a VPS's web console shows them too.
+
+## License
+
+nostros is released under the [MIT License](LICENSE).
